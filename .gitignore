@@ -1,0 +1,15 @@
+# Local editor / OS junk
+.DS_Store
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+
+# Temporary test outputs
+/tmp/
+*.log
+*.tmp
+
+# Note: dist/init.sh and dist/init.sh.sha256 are intentionally tracked in git
+# so any self-hosted git server or zip export can directly serve the bundled script.
