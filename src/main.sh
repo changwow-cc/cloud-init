@@ -19,10 +19,15 @@ _resolve_script_dir() {
 
 # @@VPS_INIT_BUNDLE_START@@
 SCRIPT_DIR="$(_resolve_script_dir)"
+if [[ "$VPS_INIT_VERSION" == dev && -f "$SCRIPT_DIR/../VERSION" ]]; then
+    VPS_INIT_VERSION="$(cat "$SCRIPT_DIR/../VERSION")"
+fi
 # shellcheck source=src/lib/core.sh
 source "${SCRIPT_DIR}/lib/core.sh"
 # shellcheck source=src/lib/validate.sh
 source "${SCRIPT_DIR}/lib/validate.sh"
+# shellcheck source=src/lib/ssh.sh
+source "${SCRIPT_DIR}/lib/ssh.sh"
 # shellcheck source=src/lib/ui.sh
 source "${SCRIPT_DIR}/lib/ui.sh"
 # shellcheck source=src/modules/01_system.sh
@@ -55,10 +60,13 @@ OPT_HOSTNAME="${VPS_INIT_HOSTNAME:-}"
 OPT_SWAP_MODE="${VPS_INIT_SWAP:-auto}"
 
 OPT_CREATE_USER="${VPS_INIT_USER:-}"
+OPT_ALLOW_EXISTING_USER="${VPS_INIT_ALLOW_EXISTING_USER:-0}"
 OPT_SSH_PORT="${VPS_INIT_SSH_PORT:-}"
 OPT_SSH_KEYS="${VPS_INIT_SSH_KEY:-}"
-OPT_DISABLE_PASSWORD_AUTH="${VPS_INIT_DISABLE_PASSWORD_AUTH:-1}"
+OPT_INSTALL_ROOT_KEY="${VPS_INIT_INSTALL_ROOT_KEY:-0}"
+OPT_DISABLE_PASSWORD_AUTH="${VPS_INIT_DISABLE_PASSWORD_AUTH:-0}"
 OPT_DISABLE_ROOT_SSH="${VPS_INIT_DISABLE_ROOT_SSH:-0}"
+OPT_FINALIZE_SSH_PORT="${VPS_INIT_FINALIZE_SSH_PORT:-0}"
 OPT_ENABLE_UFW="${VPS_INIT_ENABLE_UFW:-1}"
 OPT_UFW_PORTS="${VPS_INIT_UFW_PORTS:-80,443}"
 OPT_ENABLE_FAIL2BAN="${VPS_INIT_ENABLE_FAIL2BAN:-1}"
@@ -103,11 +111,15 @@ Module 1 - System Base:
       --no-apt-upgrade       Skip apt-get upgrade
 
 Module 2 - Security Hardening:
-      --ssh-port PORT        SSH listen port (auto-allowed in UFW & synced to Fail2ban)
+      --ssh-port PORT        Add SSH port and keep current ports during migration
+      --finalize-ssh-port    Retire old managed listeners after testing --ssh-port
       --user NAME            Create non-root user with passwordless sudo
-      --ssh-key KEY          SSH public key string (repeatable)
-      --keep-password-auth   Do not disable SSH password authentication
-      --disable-root-ssh     Set PermitRootLogin no (requires --user and valid SSH key)
+      --allow-existing-user  Permit changes to an existing user, including NOPASSWD sudo
+      --ssh-key KEY          Plain OpenSSH public key (repeatable, targets --user)
+      --install-root-key     Explicitly install --ssh-key for root too
+      --keep-password-auth   Preserve current authentication settings (default)
+      --disable-password-auth  Disable password and keyboard-interactive with --ssh-key
+      --disable-root-ssh     Set PermitRootLogin no (requires --user and --ssh-key)
       --ufw-ports LIST       Extra UFW ports besides SSH (default: 80,443; empty for SSH only)
       --no-ufw               Disable UFW firewall setup
       --no-fail2ban          Disable Fail2ban installation & setup
@@ -137,7 +149,7 @@ _apply_modules_csv() {
     IFS=',' read -r -a items <<< "$csv"
     local item
     for item in "${items[@]}"; do
-        item="$(printf '%s' "${item,,}" | xargs)"
+        item="$(printf '%s' "$item" | tr '[:upper:]' '[:lower:]' | xargs)"
         case "$item" in
             system)   MOD_SYSTEM=1 ;;
             security) MOD_SECURITY=1 ;;
@@ -202,6 +214,10 @@ parse_args() {
                 OPT_SSH_PORT="$2"
                 shift 2
                 ;;
+            --finalize-ssh-port) OPT_FINALIZE_SSH_PORT=1; shift ;;
+            --allow-existing-user) OPT_ALLOW_EXISTING_USER=1; shift ;;
+            --install-root-key) OPT_INSTALL_ROOT_KEY=1; shift ;;
+            --disable-password-auth) OPT_DISABLE_PASSWORD_AUTH=1; shift ;;
             --user)
                 [[ $# -ge 2 ]] || die "--user requires a value"
                 OPT_CREATE_USER="$2"
@@ -209,6 +225,7 @@ parse_args() {
                 ;;
             --ssh-key)
                 [[ $# -ge 2 ]] || die "--ssh-key requires a value"
+                [[ -n "$2" ]] || die "--ssh-key is empty. Check the public key file."
                 if [[ -n "$OPT_SSH_KEYS" ]]; then
                     OPT_SSH_KEYS+=$'\n'"$2"
                 else
@@ -298,12 +315,30 @@ validate_all_options() {
             || die "Invalid --swap value: '${OPT_SWAP_MODE}' (use auto, off, 1G, 2G, or MB 128-65536)"
     fi
 
+    if [[ -n "$OPT_CREATE_USER" ]]; then
+        validate_username "$OPT_CREATE_USER" || die "Invalid --user: '${OPT_CREATE_USER}'"
+        if id "$OPT_CREATE_USER" >/dev/null 2>&1; then
+            _sec_check_existing_user "$OPT_CREATE_USER"
+        elif [[ "$MOD_SECURITY" -ne 1 ]]; then
+            die "--user requires the security module to create a new account."
+        elif [[ -z "$OPT_SSH_KEYS" ]]; then
+            log_warn "No public key supplied. The new account will have no password. Keep using your current login."
+        fi
+    fi
+
     if [[ "$MOD_SECURITY" -eq 1 ]]; then
         validate_port "$OPT_SSH_PORT" || die "Invalid --ssh-port: '${OPT_SSH_PORT}'"
-        if [[ -n "$OPT_CREATE_USER" ]]; then
-            validate_username "$OPT_CREATE_USER" || die "Invalid --user: '${OPT_CREATE_USER}'"
+        if [[ "$OPT_DISABLE_ROOT_SSH" == 1 ]]; then
+            [[ -n "$OPT_CREATE_USER" && "$OPT_INSTALL_ROOT_KEY" == 0 ]] \
+                || die "--disable-root-ssh needs --user and cannot be combined with --install-root-key."
+        fi
+        if [[ "$OPT_DISABLE_ROOT_SSH" == 1 || "$OPT_DISABLE_PASSWORD_AUTH" == 1 || "$OPT_INSTALL_ROOT_KEY" == 1 ]]; then
+            [[ -n "$OPT_SSH_KEYS" ]] || die "SSH authentication changes require an explicit --ssh-key."
         fi
         if [[ -n "$OPT_SSH_KEYS" ]]; then
+            [[ -n "$OPT_CREATE_USER" || "$OPT_INSTALL_ROOT_KEY" == 1 ]] \
+                || die "Supply --user for --ssh-key or explicitly select --install-root-key."
+            command -v ssh-keygen >/dev/null || die "Install openssh-client to verify public keys."
             local line has_any_valid=0
             while IFS= read -r line || [[ -n "$line" ]]; do
                 line="$(printf '%s' "$line" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
@@ -321,19 +356,28 @@ validate_all_options() {
     if [[ "$MOD_NETWORK" -eq 1 ]]; then
         validate_dns_list "$OPT_DNS_SERVERS" || die "Invalid --dns list: '${OPT_DNS_SERVERS}'"
     fi
+    if [[ "$MOD_DOCKER" -eq 1 ]]; then
+        [[ "$OPT_DOCKER_LOG_MAX_SIZE" =~ ^[1-9][0-9]{0,8}[kKmMgG]?$ ]] \
+            || die "--docker-log-size requires a positive size such as 20m."
+        [[ "$OPT_DOCKER_LOG_MAX_FILE" =~ ^[1-9][0-9]{0,8}$ ]] \
+            || die "--docker-log-files requires a positive integer."
+    fi
 }
 
 print_final_report() {
     local ip
     ip="$(detect_server_ip)"
-    local login_user="${OPT_CREATE_USER:-root}"
+    local login_user="${SUDO_USER:-root}"
+    if [[ -n "$OPT_SSH_KEYS" ]]; then
+        login_user="${OPT_CREATE_USER:-root}"
+    fi
 
     printf '\n%s============================================================%s\n' "$C_GREEN" "$C_RESET"
     printf '%s VPS Initialization Complete (%s)%s\n' "$C_BOLD" "$VPS_INIT_VERSION" "$C_RESET"
     printf '%s============================================================%s\n' "$C_GREEN" "$C_RESET"
 
     local item
-    for item in "${VPS_INIT_SUMMARY[@]}"; do
+    for item in ${VPS_INIT_SUMMARY[@]+"${VPS_INIT_SUMMARY[@]}"}; do
         printf '  %s\n' "$item"
     done
 
@@ -361,6 +405,11 @@ print_final_report() {
 
 main() {
     parse_args "$@"
+    SSH_PORT_EXPLICIT=0
+    if [[ -n "$OPT_SSH_PORT" ]]; then SSH_PORT_EXPLICIT=1; fi
+    if [[ "$OPT_FINALIZE_SSH_PORT" == 1 && -z "$OPT_SSH_PORT" ]]; then
+        die "Specify the tested --ssh-port explicitly when using --finalize-ssh-port."
+    fi
     detect_os
     require_root
 
@@ -371,7 +420,9 @@ main() {
     fi
 
     if [[ "$VPS_INIT_YES" -ne 1 ]]; then
+        local previous_port="$OPT_SSH_PORT"
         run_interactive_ui
+        if [[ "$OPT_SSH_PORT" != "$previous_port" ]]; then SSH_PORT_EXPLICIT=1; fi
     fi
 
     validate_all_options

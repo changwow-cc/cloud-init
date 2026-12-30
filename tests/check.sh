@@ -3,6 +3,7 @@
 # validator unit tests, idempotency tests, and end-to-end --dry-run tests.
 
 set -Eeuo pipefail
+export LC_ALL=C
 
 ROOT_DIR="$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 PASS=0
@@ -52,6 +53,7 @@ ALL_SCRIPTS=(
     "${ROOT_DIR}/src/main.sh"
     "${ROOT_DIR}/src/lib/core.sh"
     "${ROOT_DIR}/src/lib/validate.sh"
+    "${ROOT_DIR}/src/lib/ssh.sh"
     "${ROOT_DIR}/src/lib/ui.sh"
     "${ROOT_DIR}/src/modules/01_system.sh"
     "${ROOT_DIR}/src/modules/02_security.sh"
@@ -59,6 +61,8 @@ ALL_SCRIPTS=(
     "${ROOT_DIR}/src/modules/04_tools.sh"
     "${ROOT_DIR}/src/modules/05_docker.sh"
     "${ROOT_DIR}/scripts/build.sh"
+    "${ROOT_DIR}/tests/check.sh"
+    "${ROOT_DIR}/tests/fixture.sh"
     "${ROOT_DIR}/dist/init.sh"
 )
 
@@ -67,7 +71,7 @@ for f in "${ALL_SCRIPTS[@]}"; do
 done
 
 if command -v shellcheck >/dev/null 2>&1; then
-    assert_ok "shellcheck dist/init.sh" shellcheck -S warning "${ROOT_DIR}/dist/init.sh"
+    assert_ok "shellcheck bundle, build and tests" shellcheck -S warning "$ROOT_DIR/dist/init.sh" "$ROOT_DIR/scripts/build.sh" "$ROOT_DIR/tests/"*.sh
 else
     printf '[SKIP] shellcheck not installed locally\n'
 fi
@@ -83,11 +87,8 @@ else
     fail "dist/init.sh is out of date (run 'make build')"
 fi
 
-if [[ -f "${ROOT_DIR}/dist/init.sh.sha256" ]]; then
-    assert_ok "sha256sum verifies dist/init.sh" bash -c "cd '${ROOT_DIR}/dist' && sha256sum -c init.sh.sha256 >/dev/null"
-else
-    fail "dist/init.sh.sha256 missing"
-fi
+assert_ok "SHA-256 matches reproducible build" cmp -s "$ROOT_DIR/dist/init.sh.sha256" "$TMP_DIST/init.sh.sha256"
+assert_eq "$(bash "$ROOT_DIR/dist/init.sh" --version)" "vps-init ${VPS_INIT_BUILD_VERSION:-$(cat "$ROOT_DIR/VERSION")}" "release version"
 
 # Verify Shanghai is never referenced anywhere in src/ or dist/
 if grep -rni "shanghai" "${ROOT_DIR}/src" "${ROOT_DIR}/dist" >/dev/null 2>&1; then
@@ -104,7 +105,7 @@ else
 fi
 
 echo "=== 3. Validator Unit Tests ==="
-VPS_INIT_TESTING=1
+export VPS_INIT_TESTING=1 VPS_INIT_LOG_FILE="$TMP_DIST/test.log"
 # shellcheck source=src/main.sh
 source "${ROOT_DIR}/src/main.sh"
 
@@ -133,6 +134,8 @@ assert_fail "validate_timezone Bad/Zone" validate_timezone "Bad/Zone"
 SAMPLE_KEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl test@vps"
 assert_ok   "validate_ssh_pubkey_line ed25519" validate_ssh_pubkey_line "$SAMPLE_KEY"
 assert_fail "validate_ssh_pubkey_line garbage" validate_ssh_pubkey_line "not-a-valid-key"
+assert_fail "truncated OpenSSH key" validate_ssh_pubkey_line "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5"
+assert_fail "forced command is not a login key" validate_ssh_pubkey_line "command=\"false\" $SAMPLE_KEY"
 
 assert_eq "$(normalize_swap_spec "auto")" "auto" "normalize_swap_spec auto"
 assert_eq "$(normalize_swap_spec "off")"  "off"  "normalize_swap_spec off"
@@ -142,13 +145,17 @@ assert_fail "normalize_swap_spec 10M (too small)" normalize_swap_spec "10M"
 
 assert_ok   "validate_dns_list 1.1.1.1,8.8.8.8" validate_dns_list "1.1.1.1,8.8.8.8"
 assert_fail "validate_dns_list 999.1.1.1"       validate_dns_list "999.1.1.1"
+assert_ok "IPv6 full, compressed and IPv4-mapped" validate_dns_list "2001:0:0:1:2:3:4:5,::1,2001:db8::,::ffff:192.0.2.2"
+for bad in ':::' '2001:db8:1' '1::2::3' '::ffff:192.0.2.300' '::12345' '1:2:3:4:5:6:7:8::' '1.1.1.1,'; do
+    assert_fail "reject DNS $bad" validate_dns_list "$bad"
+done
 
 echo "=== 4. Idempotent Block & Backup Tests ==="
 WORK_DIR="${TMP_DIST}/idempotent"
 mkdir -p "$WORK_DIR"
-VPS_INIT_DRY_RUN=0
+export VPS_INIT_DRY_RUN=0
 VPS_INIT_BACKUP_ROOT="${WORK_DIR}/backups"
-VPS_INIT_BACKUP_DIR=""
+export VPS_INIT_BACKUP_DIR=""
 
 TARGET_RC="${WORK_DIR}/bashrc"
 printf '# original user content\nexport FOO=1\n' > "$TARGET_RC"
@@ -165,26 +172,144 @@ assert_ok "ensure_managed_block preserves original user content" grep -Fq 'expor
 BACKUP_MATCH="$(find "$VPS_INIT_BACKUP_ROOT" -type f -name bashrc | wc -l | xargs)"
 assert_eq "$BACKUP_MATCH" "1" "backup_file creates original backup once without overwriting"
 
-echo "=== 5. End-to-End Dry-Run Tests on dist/init.sh ==="
-DRY_OUT="$(bash "${ROOT_DIR}/dist/init.sh" --dry-run --yes \
-    --ssh-port 2222 \
-    --user ops \
-    --ssh-key "$SAMPLE_KEY" \
-    --hostname vps-test-01 \
-    --dns 1.1.1.1,8.8.8.8 2>&1)"
+echo "=== 5. Bundled CLI, account consent and migration ==="
+fixture() {
+    local dir="$TMP_DIST/$1"
+    mkdir -p "$dir"
+    env -i PATH="$PATH" HOME="$dir" LC_ALL=C TEST_KEY="$SAMPLE_KEY" \
+        TEST_SSHD="${TEST_SSHD:-}" TEST_HOST_KEY="${TEST_HOST_KEY:-}" \
+        bash "$ROOT_DIR/tests/fixture.sh" "$dir" "$@"
+}
+dry() { fixture dry "$@" 2>&1; }
+DRY_OUT="$(dry --ssh-port 2222 --user ops --ssh-key "$SAMPLE_KEY" --hostname vps-test-01 --dns 1.1.1.1,8.8.8.8)" \
+    || { printf '%s\n' "$DRY_OUT" >&2; exit 1; }
+assert_ok "UTC by default" grep -Fq "Timezone : UTC" <<< "$DRY_OUT"
+assert_ok "preserve authentication with new key" grep -Fq "PasswordAuth=unchanged | PermitRootLogin=unchanged" <<< "$DRY_OUT"
+assert_ok "UFW permits new and original ports" grep -Fq "2222/tcp 22/tcp 80/tcp 443/tcp" <<< "$DRY_OUT"
+assert_ok "UFW allow before SSH reload" awk '/ufw allow 2222/{a=NR} /reload SSH/{b=NR} END{exit !(a && b>a)}' <<< "$DRY_OUT"
+assert_ok "Fail2ban covers both ports" grep -Fq "Fail2ban : enabled (sshd port 2222,22" <<< "$DRY_OUT"
+assert_ok "SSH test hint" grep -Fq "ssh -p 2222 ops@" <<< "$DRY_OUT"
+assert_fail "no implicit root key" grep -Fq '/root/.ssh/authorized_keys' <<< "$DRY_OUT"
+assert_ok "locked account does not change current auth" grep -Fq 'PasswordAuth=unchanged | PermitRootLogin=unchanged' <<< "$(dry --modules security --user ops)"
+assert_ok "explicit hardening" grep -Fq 'PasswordAuth=no | PermitRootLogin=no' <<< "$(dry --modules security --user ops --ssh-key "$SAMPLE_KEY" --disable-password-auth --disable-root-ssh)"
+assert_ok "explicit root key" grep -Fq '/root/.ssh/authorized_keys' <<< "$(dry --modules security --install-root-key --ssh-key "$SAMPLE_KEY")"
+assert_fail "root key requires consent" dry --ssh-key "$SAMPLE_KEY" >/dev/null
+assert_fail "existing user requires consent" dry --user existing >/dev/null
+assert_fail "Docker-only also needs consent" dry --modules docker --user existing >/dev/null
+assert_ok "allow existing user explicitly" dry --user existing --allow-existing-user >/dev/null
+assert_fail "reject missing key for password changes" dry --user ops --disable-password-auth >/dev/null
+assert_fail "reject missing key for root changes" dry --user ops --disable-root-ssh >/dev/null
+assert_fail "reject malformed key before changes" dry --user ops --ssh-key 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5' >/dev/null
+assert_fail "reject empty --ssh-key from a missing file" dry --user ops --ssh-key "" >/dev/null
+assert_fail "cannot finalize before adding port" dry --ssh-port 2222 --finalize-ssh-port >/dev/null
+assert_fail "reject invalid Docker option" dry --docker-log-files 0 >/dev/null
 
-assert_ok "dry-run runs with UTC default"          grep -Fq "Timezone : UTC" <<< "$DRY_OUT"
-assert_ok "dry-run configures custom SSH port 2222" grep -Fq "Port 2222" <<< "$DRY_OUT"
-assert_ok "dry-run disables password auth with key" grep -Fq "PasswordAuth=no" <<< "$DRY_OUT"
-assert_ok "dry-run allows SSH 2222 + 80 + 443 UFW"  grep -Fq "2222/tcp 80/tcp 443/tcp" <<< "$DRY_OUT"
-assert_ok "dry-run enables Fail2ban on port 2222"   grep -Fq "Fail2ban : enabled (sshd port 2222" <<< "$DRY_OUT"
-assert_ok "dry-run outputs SSH test hint"           grep -Fq "ssh -p 2222 ops@" <<< "$DRY_OUT"
+echo "=== 6. Key installation and user configuration ==="
+fixture keys
+assert_eq "$(sed -n 2p "$TMP_DIST/keys/ops/.ssh/authorized_keys")" "$SAMPLE_KEY" "separate key from unterminated comment"
+assert_eq "$(grep -c '^ssh-' "$TMP_DIST/keys/ops/.ssh/authorized_keys")" 1 "ignore key comment changes"
+assert_fail "does not write root file" test -e "$TMP_DIST/keys/root/.ssh/authorized_keys"
+fixture vim
+assert_eq "$(grep -Fc '" >>> vps-init: vim >>>' "$TMP_DIST/vim/.vimrc")" 1 "repair legacy Vim markers exactly once"
+if command -v vim >/dev/null; then
+    assert_ok "Vim can source generated file" vim -N -u NONE -i NONE -n -es -c "source $TMP_DIST/vim/.vimrc" -c 'qa!' </dev/null
+fi
+assert_ok "Btrfs native swap creation" grep -Fq 'filesystem mkswapfile --size 1024M' <<< "$(fixture btrfs)"
 
-# Anti-lockout test: running WITHOUT any SSH key must keep PasswordAuthentication=yes
-DRY_NOKEY="$(bash "${ROOT_DIR}/dist/init.sh" --dry-run --yes --modules security --ssh-port 2200 --user testnewuser 2>&1)"
-assert_ok "anti-lockout warns when no SSH key exists" grep -Fq "Anti-lockout" <<< "$DRY_NOKEY"
-assert_ok "anti-lockout keeps PasswordAuth=yes"       grep -Fq "PasswordAuth=yes" <<< "$DRY_NOKEY"
+echo "=== 7. SSH and socket rollback ==="
+assert_ok "ssh.socket detects non-default dual-stack port" fixture socket
+for scenario in ssh-bad-config ssh-bad-reload ssh-no-listener ssh-ufw-open ssh-ufw-finish ssh-success ssh-final; do
+    dir="$TMP_DIST/$scenario"
+    mkdir -p "$dir"
+    printf '# original config\n' > "$dir/sshd_config"
+    printf '# original socket\n' > "$dir/socket.conf"
+    printf 'initial rules\n' > "$dir/user.rules"
+    if [[ "$scenario" == ssh-success || "$scenario" == ssh-final ]]; then
+        assert_ok "$scenario" fixture "$scenario"
+        assert_ok "new listener configured" grep -q '^ListenStream=2222$' "$dir/socket.conf"
+        if [[ "$scenario" == ssh-final ]]; then
+            assert_fail "old listener retired" grep -q '^ListenStream=22$' "$dir/socket.conf"
+        else
+            assert_ok "old listener kept" grep -q '^ListenStream=22$' "$dir/socket.conf"
+        fi
+    else
+        assert_fail "$scenario" fixture "$scenario" 2>"$dir/stderr"
+        assert_ok "failure entered rollback" grep -Fq 'Restoring files' "$dir/stderr"
+        assert_fail "restored service verified" grep -Fq 'Rollback incomplete' "$dir/stderr"
+        assert_eq "$(cat "$dir/sshd_config")" '# original config' "restore main config"
+        assert_eq "$(cat "$dir/socket.conf")" '# original socket' "restore socket"
+        assert_fail "remove new drop-in" test -e "$dir/00-vps-init.conf"
+        if [[ "$scenario" == ssh-ufw-* ]]; then
+            assert_eq "$(cat "$dir/user.rules")" 'initial rules' "restore firewall rules"
+            assert_ok "reload restored firewall" grep -Fxq 'ufw reload' "$dir/actions"
+        fi
+        if [[ "$scenario" == ssh-ufw-open ]]; then
+            assert_fail "SSH untouched if UFW failed to open port" grep -Fxq reload "$dir/actions"
+        elif [[ "$scenario" != ssh-bad-config ]]; then
+            assert_eq "$(grep -Fxc reload "$dir/actions")" 2 "reload restored configuration"
+        fi
+    fi
+done
 
-echo ""
-printf 'Summary: %d passed, %d failed\n' "$PASS" "$FAIL"
+TEST_SSHD="$(command -v sshd || true)"
+TEST_HOST_KEY="$TMP_DIST/hostkey"
+if [[ -x "$TEST_SSHD" ]] && ssh-keygen -t ed25519 -q -N '' -f "$TEST_HOST_KEY" && \
+    "$TEST_SSHD" -t -h "$TEST_HOST_KEY" -f /dev/null 2>/dev/null; then
+    for policy in yes no; do
+        dir="$TMP_DIST/ssh-real-$policy"
+        mkdir -p "$dir"
+        printf 'PermitRootLogin %s\nPasswordAuthentication %s\n' "$policy" "$policy" > "$dir/sshd_config"
+        assert_ok "isolated real sshd -t/-T with original policy $policy" fixture "ssh-real-$policy"
+        effective="$("$TEST_SSHD" -h "$TEST_HOST_KEY" -T -f "$dir/sshd_config")"
+        assert_eq "$(_ssh_value "$effective" permitrootlogin)" "$policy" "keep root login policy"
+        assert_eq "$(_ssh_value "$effective" passwordauthentication)" "$policy" "keep password policy"
+        assert_eq "$(_ssh_ports "$effective")" "2222 22" "sshd accepts both ports"
+    done
+    dir="$TMP_DIST/ssh-real-harden"
+    mkdir -p "$dir"
+    printf 'PermitRootLogin yes\nPasswordAuthentication yes\n' > "$dir/sshd_config"
+    assert_ok "explicit disable after key install and simulated sudo check" fixture ssh-real-harden
+    effective="$("$TEST_SSHD" -h "$TEST_HOST_KEY" -T -f "$dir/sshd_config")"
+    assert_eq "$(_ssh_value "$effective" passwordauthentication)" no "disable password explicitly"
+    assert_eq "$(_ssh_value "$effective" permitrootlogin)" no "disable root explicitly"
+    cp "$dir/sshd_config" "$dir/main-first"
+    cp "$dir/00-vps-init.conf" "$dir/dropin-first"
+    assert_ok "repeat hardening" fixture ssh-real-harden
+    assert_ok "main config unchanged on repeat" cmp -s "$dir/sshd_config" "$dir/main-first"
+    assert_ok "drop-in unchanged on repeat" cmp -s "$dir/00-vps-init.conf" "$dir/dropin-first"
+else
+    echo '[SKIP] local sshd unavailable or unable to test an isolated host key'
+fi
+
+echo "=== 8. Docker logging, validation and restart recovery ==="
+if command -v jq >/dev/null; then
+    for scenario in docker-custom docker-invalid docker-validate-fail docker-restart-fail docker-success; do
+        dir="$TMP_DIST/$scenario"
+        mkdir -p "$dir"
+        case "$scenario" in
+            docker-custom) echo '{"log-driver":"syslog","log-opts":{"syslog-address":"udp://127.0.0.1:514"}}' ;;
+            docker-invalid) echo '{' ;;
+            *) echo '{"ipv6":false,"log-opts":{"labels":"test"}}' ;;
+        esac > "$dir/daemon.json"
+        cp "$dir/daemon.json" "$dir/original"
+        case "$scenario" in
+            docker-success)
+                assert_ok "merge rotation" fixture "$scenario"
+                assert_ok "preserve unrelated Docker config" jq -e '.ipv6==false and .["log-opts"]=={"labels":"test","max-size":"20m","max-file":"3"}' "$dir/daemon.json"
+                continue ;;
+            docker-custom) assert_ok "preserve alternate driver" fixture "$scenario" ;;
+            *) assert_fail "$scenario" fixture "$scenario" 2>"$dir/stderr" ;;
+        esac
+        assert_ok "Docker config unchanged" cmp -s "$dir/daemon.json" "$dir/original"
+        if [[ "$scenario" == docker-restart-fail ]]; then
+            assert_eq "$(grep -c '^restart docker' "$dir/actions")" 2 "restart restored Docker config"
+        else
+            assert_fail "no unnecessary restart" test -e "$dir/actions"
+        fi
+    done
+else
+    echo '[SKIP] jq not installed locally'
+fi
+
+printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 (( FAIL == 0 ))

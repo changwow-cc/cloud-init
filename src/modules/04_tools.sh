@@ -39,7 +39,7 @@ _tools_install_packages() {
 _tools_apply_configs_for_home() {
     local user="$1"
     local home="$2"
-    local owner="${user}:${user}"
+    local owner="${user}:"
 
     local bash_block
     bash_block='export HISTSIZE=10000
@@ -93,7 +93,7 @@ set -g status-fg colour136
 set -g status-right "%Y-%m-%d %H:%M %Z"'
 
     ensure_managed_block "${home}/.bashrc" "bash" "$bash_block" "$owner"
-    ensure_managed_block "${home}/.vimrc" "vim" "$vim_block" "$owner"
+    ensure_managed_block "${home}/.vimrc" "vim" "$vim_block" "$owner" '"'
     ensure_managed_block "${home}/.tmux.conf" "tmux" "$tmux_block" "$owner"
 }
 

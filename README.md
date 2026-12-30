@@ -1,139 +1,145 @@
 # VPS Init (`cloud-init`)
 
-面向 **Debian / Ubuntu (APT)** 的模块化 VPS 一键初始化脚本：
-- 仓库按模块组织维护，通过纯 Bash 脚本本地构建为**单个零依赖发布文件** [`dist/init.sh`](dist/init.sh)（连同校验文件提交在仓库中）。
-- **不绑定 GitHub**：可直接挂载在自建 Git（Gitea / GitLab）、静态工具站、Nginx、对象存储或通过 zip 上传发布。
-- **双模式使用**：默认启动 `whiptail` 图形勾选框/输入框向导（兼容 `curl | sudo bash` 管道执行）；支持 CLI 参数与环境变量实现全自动无人值守。
-- **安全防锁死 & 幂等可重入**：修改前自动备份到 `/var/backups/vps-init/<时间戳>/`，重复运行不叠加垃圾配置。
+面向 Debian 和 Ubuntu 的 VPS 初始化脚本。源码按模块维护，发布时打包成 [dist/init.sh](dist/init.sh) 和 [SHA-256 校验文件](dist/init.sh.sha256)。可通过自建 Git、静态站点或文件传输分发。
 
----
+**本版默认保留已有 SSH 认证策略。** 指定新端口时先保留旧监听。只有明确要求时才关闭密码认证、禁用 root SSH、向 root 写入公钥或修改已有账号的权限。
 
-## 快速使用（工具站一键 `curl`）
+## 真机测试
 
-将 [`dist/init.sh`](dist/init.sh) 上传到你的工具站（例如 `https://tools.example.com/init.sh`）后，在新购入的 VPS 上执行：
+首次测试建议使用有云控制台或救援入口的测试机，保留当前 SSH 窗口。若要使用 2222 端口，先在云安全组放行对应的 TCP 入站连接。脚本只管理本机 UFW，无法检查云安全组、外部防火墙或端口转发。
 
-### 1. 交互式图形向导（默认）
+### 1. 核对发布文件并预演
+
+把 `dist/init.sh` 和 `dist/init.sh.sha256` 放在服务器的同一个目录。下列命令均在该目录执行。校验文件需要取自可信渠道。
 
 ```bash
-curl -fsSL https://tools.example.com/init.sh | sudo bash
+sha256sum -c init.sh.sha256 &&
+bash init.sh --version &&
+sudo bash init.sh --yes --dry-run --modules security --ssh-port 2222
 ```
 
-运行后会弹出 `whiptail` 图形勾选框与输入框，可直观选择模块、输入目标 SSH 端口（UFW 和 Fail2ban 会自动同步放行与保护）、粘贴 SSH 公钥并预览完整执行计划后确认开始。
+先检查预演里的当前端口、保留端口、UFW 和 Fail2ban 计划。预演不会安装软件、写配置、修改账户或重启服务。实际监听和服务状态要在正式执行时检查。
 
-### 2. 全自动无人值守模式（推荐收藏为个人快捷命令）
+### 2. 只运行安全模块
+
+下面假设当前 SSH 端口是 22，要创建一个全新的 `ops` 账号，并已将**公钥文件** `ops.pub` 放在同一目录。私钥始终留在客户端。新账号会获得免密 sudo 权限。仅测试端口迁移时可以同时去掉 `--user` 和 `--ssh-key`。
 
 ```bash
-curl -fsSL https://tools.example.com/init.sh | sudo bash -s -- \
-  --yes \
-  --ssh-port 2222 \
-  --user ops \
-  --ssh-key "ssh-ed25519 AAAA... your-comment" \
-  --hostname vps-edge-01
+sudo bash init.sh --yes --modules security \
+  --ssh-port 2222 --user ops --ssh-key "$(cat ./ops.pub)"
 ```
 
-### 3. 预演模式（仅查看将执行的操作，不改动系统）
+默认还会启用 UFW 并放行 TCP 80、443。已有其他服务时用 `--ufw-ports` 列出相关端口，或者指定 `--no-ufw` 自行管理防火墙。仅额外放行 SSH 可用 `--ufw-ports ""`。
+
+检查原窗口中的状态。普通 sshd 和 systemd 的 ssh.socket 都可能持有监听端口。
 
 ```bash
-curl -fsSL https://tools.example.com/init.sh | sudo bash -s -- --dry-run --yes --ssh-port 2222
+sudo sshd -t
+sudo sshd -T | grep -E '^(port|permitrootlogin|passwordauthentication|kbdinteractiveauthentication) '
+sudo ss -lntp
+sudo ufw status verbose
+sudo fail2ban-client status sshd
 ```
 
----
+### 3. 从客户端新开窗口验证
 
-## 功能模块与默认配置
-
-| 模块 | 默认启用 | 核心内容 |
-| :--- | :---: | :--- |
-| **1. `system` 系统基础** | 是 | 非交互式 `apt upgrade`、时区默认 **`UTC`**、可选修改 Hostname（同步 `/etc/hosts`）、智能自动 Swap（已有 swap 则幂等跳过） |
-| **2. `security` 安全加固** | 是 | 可选创建免密 `sudo` 普通用户（`visudo -cf` 校验）、手动粘贴/传参导入 SSH 公钥、SSH 端口自定义、**防锁死保护**、**默认启用 UFW（自动放行所选 SSH 端口 + 默认 `80,443`）**、**默认启用 Fail2ban**（同步 SSH 端口，兼容 Debian 12+ / Ubuntu 24.04 `systemd` 后端） |
-| **3. `network` 网络调优** | 是 | 开启 BBR + `fq` 拥塞控制与稳妥的 TCP `sysctl` 参数（`/etc/sysctl.d/99-vps-init.conf`）、可选自定义 DNS（自动适配 `systemd-resolved`） |
-| **4. `tools` 常用工具与终端** | 是 | 安装 `curl wget git vim tmux htop jq unzip rsync ncdu mtr-tiny net-tools dnsutils` 等常用工具；使用标记块幂等注入轻量 Bash / vim / tmux 配置（不装 Zsh） |
-| **5. `docker` 容器环境** | 是 | 官方源安装 Docker Engine + Compose v2、使用 `jq` 安全合并 `/etc/docker/daemon.json` 开启日志轮转（默认 `20m x 3`）、将新建用户加入 `docker` 组 |
-
-### SSH 防锁死机制
-
-1. 写入 `/etc/ssh/sshd_config.d/00-vps-init.conf`（`00-` 优先于云镜像自带的 `50-cloud-init.conf`），同时自动兼容 Ubuntu 22.10+ / 24.04 的 `ssh.socket`。
-2. **仅当确认目标登录账号已存在格式合法的 SSH 公钥时**，才会关闭 `PasswordAuthentication`；否则自动保留密码登录并输出醒目警告。
-3. 默认 `PermitRootLogin prohibit-password`；仅在同时指定 `--disable-root-ssh` 且已创建带合法公钥的普通 sudo 用户时，才会禁止 root SSH 登录。
-4. 每次改动后强制运行 `sshd -t` 校验语法，失败则自动回滚并中止重启。
-5. UFW 在 `enable` 前必定先放行选定的 SSH 端口。
-6. 初始化完成后输出新终端测试命令（`ssh -p <端口> <用户>@<IP>`），建议验证可正常登录后再关闭当前会话。
-
----
-
-## 常用 CLI 参数与环境变量
-
-所有核心选项均支持 CLI 参数和 `VPS_INIT_*` 环境变量（CLI 优先于环境变量）：
-
-| CLI 参数 | 环境变量 | 默认值 | 说明 |
-| :--- | :--- | :--- | :--- |
-| `-y`, `--yes` | `VPS_INIT_YES=1` | `0` | 非交互式静默执行 |
-| `--dry-run` | `VPS_INIT_DRY_RUN=1` | `0` | 预演模式，不修改系统 |
-| `--modules LIST` | - | 全部 5 个 | 仅执行指定模块（如 `system,security`） |
-| `--skip-<mod>` | - | - | 跳过指定模块（如 `--skip-docker`） |
-| `--timezone TZ` | `VPS_INIT_TIMEZONE` | `UTC` | 系统时区 |
-| `--hostname NAME` | `VPS_INIT_HOSTNAME` | 保持原值 | 主机名 |
-| `--swap SPEC` | `VPS_INIT_SWAP` | `auto` | `auto` / `off` / `1G` / `2G` / MB 数值 |
-| `--ssh-port PORT` | `VPS_INIT_SSH_PORT` | 当前端口（通常 `22`） | SSH 端口，UFW 与 Fail2ban 自动同步 |
-| `--user NAME` | `VPS_INIT_USER` | 空（不创建） | 新建普通 sudo 用户 |
-| `--ssh-key KEY` | `VPS_INIT_SSH_KEY` | 空 | SSH 公钥字符串（可重复传多次） |
-| `--keep-password-auth` | `VPS_INIT_DISABLE_PASSWORD_AUTH=0` | 禁用（有公钥时） | 保留 SSH 密码登录 |
-| `--disable-root-ssh` | `VPS_INIT_DISABLE_ROOT_SSH=1` | `0` | 彻底禁止 root SSH 登录（需 `--user` + 公钥） |
-| `--ufw-ports LIST` | `VPS_INIT_UFW_PORTS` | `80,443` | 除 SSH 外额外放行的 UFW 端口 |
-| `--no-ufw` | `VPS_INIT_ENABLE_UFW=0` | 启用 | 跳过 UFW 配置 |
-| `--no-fail2ban` | `VPS_INIT_ENABLE_FAIL2BAN=0` | 启用 | 跳过 Fail2ban |
-| `--no-bbr` | `VPS_INIT_ENABLE_BBR=0` | 启用 | 跳过 BBR 与 sysctl 调优 |
-| `--dns LIST` | `VPS_INIT_DNS` | 保持原值 | 自定义 DNS（如 `1.1.1.1,8.8.8.8`） |
-| `--no-shell-config` | `VPS_INIT_CONFIGURE_SHELL=0` | 启用 | 仅装工具，不改 `.bashrc`/`.vimrc`/`.tmux.conf` |
-| `--no-apt-upgrade` | `VPS_INIT_APT_UPGRADE=0` | 启用 | 跳过 `apt-get upgrade` |
-
-完整帮助可通过 `bash dist/init.sh --help` 查看。
-
----
-
-## 目录结构与本地开发/构建
-
-```text
-.
-├── Makefile                  # make build / make check / make clean
-├── scripts/
-│   └── build.sh              # 纯 Bash 本地打包器（无平台依赖）
-├── dist/
-│   ├── init.sh               # 打包成品（已提交进 git，可直接挂载工具站）
-│   └── init.sh.sha256        # 成品 SHA-256 校验和
-├── src/
-│   ├── main.sh               # 入口、参数解析、双模式调度
-│   ├── lib/
-│   │   ├── core.sh           # 日志、OS 检测、备份、幂等文件写入
-│   │   ├── validate.sh       # 输入校验与规范化
-│   │   └── ui.sh             # whiptail 图形勾选框向导 + 文本降级
-│   └── modules/
-│       ├── 01_system.sh      # 系统基础
-│       ├── 02_security.sh    # 安全加固
-│       ├── 03_network.sh     # 网络调优
-│       ├── 04_tools.sh       # 常用工具与轻量终端
-│       └── 05_docker.sh      # Docker 环境
-└── tests/
-    └── check.sh              # 语法检查、打包一致性、单元测试、dry-run 验证
-```
-
-### 本地修改后重新构建与验证
+将示例地址换成 VPS 公网地址。指定第 2 步公钥对应的私钥，只用密钥认证测试。
 
 ```bash
-# 重新打包 dist/init.sh 与 dist/init.sh.sha256
+ssh -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes -o PreferredAuthentications=publickey -p 2222 ops@203.0.113.10
+```
+
+在新会话执行 `sudo -n id -u`，应输出 `0`。登录失败或提权失败时，**保留原会话，不执行收尾步骤**。检查安全组、监听端口、密钥及服务日志。
+
+### 4. 验证成功后按需收尾
+
+在新端口会话中进入发布文件所在目录。只撤销旧监听可以执行下面的命令。
+
+```bash
+sudo bash init.sh --yes --modules security --ssh-port 2222 --finalize-ssh-port
+```
+
+该操作要求目标端口已经在监听。它会移除脚本配置中的其他监听端口，并尝试清理带有 `vps-init-ssh` 标记的旧 UFW 规则。管理员自行配置的端口和防火墙规则需要单独检查。若主配置仍显式设置其他 SSH 端口，脚本会中止收尾并恢复文件。
+
+如果还需要禁用密码和 root SSH，确认刚才已通过对应密钥登录，使用同一份公钥执行下面的命令。已有用户需要显式授权。
+
+```bash
+sudo bash init.sh --yes --modules security --ssh-port 2222 \
+  --user ops --allow-existing-user --ssh-key "$(cat ./ops.pub)" \
+  --disable-password-auth --disable-root-ssh
+```
+
+再次新开窗口验证密钥登录和 sudo。确认无误后再关掉原窗口。如果前一步使用了 `--no-ufw`、`--no-fail2ban` 或自定义 `--ufw-ports`，后续执行也要带上同样的参数。
+
+## 交互和无人值守
+
+直接运行 `sudo bash init.sh` 进入向导。默认勾选五个模块，使用 whiptail，缺失时会尝试安装，也支持文本模式。通过自己的工具站执行时可用 `curl -fsSL https://tools.example.com/init.sh | sudo bash`。首次使用建议先下载、检查和校验文件。
+
+使用 `--yes` 跳过向导。以下命令演示运行其余四个模块，包含软件升级和 Docker 安装。
+
+```bash
+sudo bash init.sh --yes --modules system,network,tools,docker --hostname vps-edge-01
+```
+
+| 模块 | 默认操作 |
+| --- | --- |
+| `system` | 非交互式 APT 升级、UTC 时区、可选主机名、自动 Swap。已有活动 Swap 会跳过。Btrfs 使用原生 `btrfs filesystem mkswapfile`，不支持时给出警告并跳过。 |
+| `security` | 可选免密 sudo 用户和公钥、SSH 配置、UFW、Fail2ban。迁移时保护新旧 SSH 端口。 |
+| `network` | 内核支持时启用 BBR 和 fq，写入 TCP sysctl，可选 DNS。 |
+| `tools` | 安装常用命令行工具，用标记块更新 Bash、Vim 和 tmux 配置。 |
+| `docker` | 安装 Docker Engine 和 Compose，配置新容器的日志轮转，为指定用户添加 docker 组权限。变更守护进程配置可能重启 Docker。 |
+
+## SSH 和回滚边界
+
+- `--user` 会配置免密 sudo。对已有普通用户重复执行需带 `--allow-existing-user`。启用 Docker 模块时还会赋予 docker 组权限。请只指定可信的管理员账号。
+- `--ssh-key` 仅接受能由 `ssh-keygen` 解析的普通 OpenSSH 公钥。脚本按密钥内容去重，拒绝把已有受限公钥再添加成无限制条目。默认仅写入指定用户的 `authorized_keys`。向 root 导入需显式指定 `--install-root-key`。
+- 新建用户时不会设置密码。未提供公钥时不会据此关闭原有登录方式。默认保留现有设置，包括之前已禁用的密码或 root 登录。要关闭密码或 root 登录，必须提供公钥。脚本检查安装结果、`sshd -t`、有效配置和目标账户的登录限制。禁用 root SSH 前还会检查普通账号的免密 sudo。只有实际从客户端登录才能确认私钥和网络路径可用。
+- SSH 配置写入 `/etc/ssh/sshd_config.d/00-vps-init.conf`。缺少 Include 时只引入该文件。对使用 ssh.socket 的机器，变更端口时写入单独的 `zz-vps-init.conf`。存在自定义绑定地址时，请人工核对配置。
+- 在 SSH 和 UFW 调整期间，如果配置检查、服务重载、监听检查或防火墙命令失败，脚本会尝试恢复主配置、SSH 片段、socket 片段和相关 UFW 文件，并重载受影响服务。备份位于 `/var/backups/vps-init/` 的独立子目录，日志默认为 `/var/log/vps-init.log`。
+- Docker 使用其他日志驱动时保留原配置。无效 JSON 会中止操作。支持 `dockerd --validate` 时先验证候选配置。重启失败会尝试恢复原文件和之前处于活动状态的服务。
+- 回滚范围限于上述配置。已安装的软件、用户、sudo 权限、公钥和其他模块的变更不会整体撤销。断电、强制杀进程或服务本身无法恢复时，需要借助保留的会话或云控制台处理。
+
+## 常用参数
+
+完整帮助见 `bash dist/init.sh --help`。开关环境变量使用 `0` 或 `1`。
+
+| CLI | 环境变量 | 默认值或用途 |
+| --- | --- | --- |
+| `-y`, `--yes` | `VPS_INIT_YES` | 跳过向导 |
+| `--dry-run` | `VPS_INIT_DRY_RUN` | 仅预演 |
+| `--modules LIST` | — | 默认全部，逗号分隔 |
+| `--skip-<mod>` | — | 跳过指定模块 |
+| `--timezone TZ` | `VPS_INIT_TIMEZONE` | `UTC` |
+| `--hostname NAME` | `VPS_INIT_HOSTNAME` | 保持原值 |
+| `--swap SPEC` | `VPS_INIT_SWAP` | `auto`、`off`、`1G` 或 MB 数值 |
+| `--ssh-port PORT` | `VPS_INIT_SSH_PORT` | 当前端口 |
+| `--finalize-ssh-port` | `VPS_INIT_FINALIZE_SSH_PORT` | 默认关闭，需显式提供已测试的目标端口 |
+| `--user NAME` | `VPS_INIT_USER` | 默认不创建 |
+| `--allow-existing-user` | `VPS_INIT_ALLOW_EXISTING_USER` | 默认拒绝修改已有账号 |
+| `--ssh-key KEY` | `VPS_INIT_SSH_KEY` | 可重复传入，环境变量可用换行分隔 |
+| `--install-root-key` | `VPS_INIT_INSTALL_ROOT_KEY` | 默认关闭，不能与禁用 root 登录同时使用 |
+| `--keep-password-auth` | `VPS_INIT_DISABLE_PASSWORD_AUTH=0` | 默认保留原设置 |
+| `--disable-password-auth` | `VPS_INIT_DISABLE_PASSWORD_AUTH=1` | 关闭密码和键盘交互认证，需提供公钥 |
+| `--disable-root-ssh` | `VPS_INIT_DISABLE_ROOT_SSH` | 默认关闭，需提供普通账号与公钥 |
+| `--ufw-ports LIST` | `VPS_INIT_UFW_PORTS` | `80,443`，也支持 `51820/udp` 等 |
+| `--no-ufw` | `VPS_INIT_ENABLE_UFW=0` | 跳过 UFW |
+| `--no-fail2ban` | `VPS_INIT_ENABLE_FAIL2BAN=0` | 跳过 Fail2ban |
+| `--no-bbr` | `VPS_INIT_ENABLE_BBR=0` | 跳过 BBR 和 sysctl |
+| `--dns LIST` | `VPS_INIT_DNS` | 默认保持原值，逗号分隔 IPv4 或 IPv6 |
+| `--no-shell-config` | `VPS_INIT_CONFIGURE_SHELL=0` | 跳过终端配置 |
+| `--no-apt-upgrade` | `VPS_INIT_APT_UPGRADE=0` | 跳过系统升级 |
+| `--docker-log-size SZ` | `VPS_INIT_DOCKER_LOG_MAX_SIZE` | `20m` |
+| `--docker-log-files N` | `VPS_INIT_DOCKER_LOG_MAX_FILE` | `3` |
+
+## 本地构建和验证
+
+维护入口是 `src/main.sh`，通用函数和 SSH 逻辑位于 `src/lib/`，五个模块位于 `src/modules/`。修改源码或 [VERSION](VERSION) 后执行：
+
+```bash
 make build
-
-# 运行完整校验（语法、一致性、单元测试、dry-run 端到端测试）
 make check
 ```
 
-> 即使脱离 Git（例如打包成 `.zip` 上传到服务器构建），直接运行 `bash scripts/build.sh` 也能正常生成 `dist/init.sh`。
+`scripts/build.sh` 从源码和固定版本生成发布文件，使用 `sha256sum` 或 `shasum` 计算校验和，无需 Git。可通过 `VPS_INIT_BUILD_VERSION` 覆盖版本。
 
-### 工具站挂载建议
-
-只需托管 `dist/init.sh`（以及可选的 `dist/init.sh.sha256`）为普通静态文件，确保 HTTP 响应头为纯文本（如 `Content-Type: text/plain; charset=utf-8`）。如果需要强校验执行：
-
-```bash
-curl -fsSL https://tools.example.com/init.sh -o init.sh
-curl -fsSL https://tools.example.com/init.sh.sha256 | sha256sum -c -
-sudo bash init.sh
-```
+`make check` 在临时目录重新构建并比较已提交的两个文件，不会先覆盖 `dist/`。验证包含 Bash 语法、输入校验、授权边界、发布包预演和故障回滚。需要 Bash 和 `ssh-keygen`。有 ShellCheck、Vim、可用的 sshd 和 jq 时还会执行相应检查。服务和防火墙操作在测试中使用模拟命令，测试不会启动 SSH 监听或修改本机系统配置。

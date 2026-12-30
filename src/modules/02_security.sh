@@ -21,31 +21,34 @@ _sec_get_home_dir() {
     fi
 }
 
+_sec_check_existing_user() {
+    local user="$1" uid shell
+    [[ "$OPT_ALLOW_EXISTING_USER" == 1 ]] \
+        || die "User '$user' already exists. Confirm the account before using --allow-existing-user (NOPASSWD sudo with security)."
+    uid="$(id -u "$user")"
+    shell="$(getent passwd "$user" | cut -d: -f7)"
+    [[ "$uid" -ge 1000 && "$uid" -ne 65534 && -x "$shell" && "$shell" != */nologin && "$shell" != */false ]] \
+        || die "Refusing to grant privileges to a system or non-login account: $user"
+}
+
+_sec_key_present() {
+    local file="$1" key="$2" kind blob
+    read -r kind blob _ <<< "$key"
+    awk -v kind="$kind" -v blob="$blob" '
+        $1 == kind && $2 == blob { found=1 }
+        END { exit !found }
+    ' "$file"
+}
+
 _sec_user_has_valid_key() {
-    local user="$1"
-    local home
-    home="$(_sec_get_home_dir "$user")"
-    local auth_file="${home}/.ssh/authorized_keys"
-
-    if [[ -r "$auth_file" ]]; then
-        local line
-        while IFS= read -r line || [[ -n "$line" ]]; do
-            if validate_ssh_pubkey_line "$line"; then
-                return 0
-            fi
-        done < "$auth_file"
-    fi
-
-    # In dry-run mode, if user passed a valid key that would be written to this user, count it
-    if is_dry_run && [[ -n "${OPT_SSH_KEYS:-}" ]]; then
-        local kline
-        while IFS= read -r kline || [[ -n "$kline" ]]; do
-            if validate_ssh_pubkey_line "$kline"; then
-                return 0
-            fi
-        done <<< "$OPT_SSH_KEYS"
-    fi
-
+    local file line
+    file="$(_sec_get_home_dir "$1")/.ssh/authorized_keys"
+    [[ -r "$file" && ! -L "$file" ]] || return 1
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if validate_ssh_pubkey_line "$line" && _sec_key_present "$file" "$line"; then
+            return 0
+        fi
+    done <<< "$OPT_SSH_KEYS"
     return 1
 }
 
@@ -57,6 +60,7 @@ _sec_create_sudo_user() {
     apt_install sudo
 
     if id "$user" >/dev/null 2>&1; then
+        _sec_check_existing_user "$user"
         log_info "User '${user}' already exists; ensuring sudo group membership."
     else
         log_info "Creating user '${user}'..."
@@ -110,6 +114,8 @@ _sec_install_keys_for_user() {
         return 0
     fi
 
+    [[ -d "$home" && ! -L "$home" && ! -L "$ssh_dir" && ! -L "$auth_file" && ( ! -e "$auth_file" || -f "$auth_file" ) ]] \
+        || die "Unsafe or missing home/SSH path for '$user'."
     mkdir -p "$ssh_dir"
     chmod 0700 "$ssh_dir"
     touch "$auth_file"
@@ -120,18 +126,25 @@ _sec_install_keys_for_user() {
     while IFS= read -r line || [[ -n "$line" ]]; do
         line="$(printf '%s' "$line" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
         [[ -z "$line" || "$line" == \#* ]] && continue
-        if ! validate_ssh_pubkey_line "$line"; then
-            log_warn "Skipping invalid SSH public key line."
-            continue
-        fi
-        if ! grep -Fqx "$line" "$auth_file"; then
+        validate_ssh_pubkey_line "$line" || die "Invalid SSH key for '$user'."
+        if ! _sec_key_present "$auth_file" "$line"; then
+            # Never add an unrestricted duplicate of a key with options.
+            local kind blob
+            read -r kind blob _ <<< "$line"
+            if grep -Fq -- "$blob" "$auth_file"; then
+                die "This key already occurs in a restricted or commented entry for '$user'. Review it manually."
+            fi
             backup_file "$auth_file"
+            if [[ -s "$auth_file" && -n "$(tail -c 1 "$auth_file")" ]]; then
+                printf '\n' >> "$auth_file"
+            fi
             printf '%s\n' "$line" >> "$auth_file"
+            _sec_key_present "$auth_file" "$line" || die "Could not verify the installed key for '$user'."
             added=$(( added + 1 ))
         fi
     done <<< "$keys_raw"
 
-    chown -R "${user}:${user}" "$ssh_dir"
+    chown "${user}:" "$ssh_dir" "$auth_file"
     chmod 0700 "$ssh_dir"
     chmod 0600 "$auth_file"
 
@@ -149,251 +162,106 @@ _sec_configure_ssh_keys() {
         _sec_install_keys_for_user "$OPT_CREATE_USER" "$OPT_SSH_KEYS"
     fi
 
-    # Install for root as well unless root SSH is explicitly disabled with a valid sudo user
-    if [[ "${OPT_DISABLE_ROOT_SSH:-0}" -ne 1 || -z "${OPT_CREATE_USER:-}" ]]; then
+    if [[ "$OPT_INSTALL_ROOT_KEY" == 1 ]]; then
         _sec_install_keys_for_user "root" "$OPT_SSH_KEYS"
     fi
 }
 
-_sec_find_sshd_bin() {
-    if command -v sshd >/dev/null 2>&1; then
-        command -v sshd
-    elif [[ -x /usr/sbin/sshd ]]; then
-        printf '/usr/sbin/sshd\n'
-    elif [[ -x /sbin/sshd ]]; then
-        printf '/sbin/sshd\n'
-    fi
-}
+UFW_WAS_ACTIVE=0
+UFW_CHANGED=0
+UFW_ENABLE_ATTEMPTED=0
+UFW_ADDED=""
+UFW_FILES=(/etc/ufw/user.rules /etc/ufw/user6.rules /etc/ufw/ufw.conf /etc/default/ufw)
 
-_sec_sshd_supports_kbd_interactive() {
-    # OpenSSH 8.7+ replaced ChallengeResponseAuthentication with KbdInteractiveAuthentication
-    local sshd_bin
-    sshd_bin="$(_sec_find_sshd_bin)"
-    if [[ -n "$sshd_bin" ]]; then
-        if "$sshd_bin" -T 2>/dev/null | grep -qi '^kbdinteractiveauthentication '; then
-            return 0
+_sec_begin_network_change() {
+    local files=("$SSH_MAIN" "$SSH_DROPIN") status
+    if [[ "$SSH_SOCKET" == 1 && "$SSH_PORT_CHANGE" == 1 ]]; then
+        files+=("$SSH_SOCKET_FILE")
+    fi
+    if [[ "$OPT_ENABLE_UFW" == 1 ]]; then
+        apt_install ufw
+        files+=("${UFW_FILES[@]}")
+        if ! is_dry_run; then
+            status="$(LC_ALL=C ufw status)"
+            case "$status" in
+                'Status: active'*) UFW_WAS_ACTIVE=1 ;;
+                'Status: inactive'*) UFW_WAS_ACTIVE=0 ;;
+                *) die "Cannot determine UFW state." ;;
+            esac
+            UFW_ADDED="$(LC_ALL=C ufw show added)"
         fi
     fi
-    return 1
-}
-
-_sec_ensure_sshd_include() {
-    local main_cfg="/etc/ssh/sshd_config"
-    [[ -f "$main_cfg" ]] || return 0
-
-    if grep -Eq '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf' "$main_cfg"; then
-        return 0
-    fi
-
-    if is_dry_run; then
-        log_info "[dry-run] Prepend 'Include /etc/ssh/sshd_config.d/*.conf' to ${main_cfg}"
-        return 0
-    fi
-
-    backup_file "$main_cfg"
-    local tmp
-    tmp="$(mktemp)"
-    {
-        printf 'Include /etc/ssh/sshd_config.d/*.conf\n'
-        cat "$main_cfg"
-    } > "$tmp"
-    mv "$tmp" "$main_cfg"
-    chmod 0644 "$main_cfg"
-    log_ok "Enabled /etc/ssh/sshd_config.d/*.conf include in ${main_cfg}."
-}
-
-_sec_configure_ssh_socket_if_needed() {
-    local port="$1"
-    has_systemd || return 0
-
-    local socket_active=0
-    if systemctl is-active --quiet ssh.socket 2>/dev/null || systemctl is-enabled --quiet ssh.socket 2>/dev/null; then
-        socket_active=1
-    fi
-    [[ "$socket_active" -eq 1 ]] || return 0
-
-    log_info "Detected systemd ssh.socket activation; configuring override for port ${port}..."
-    local override_file="/etc/systemd/system/ssh.socket.d/override.conf"
-    local override_content
-    override_content="[Socket]
-ListenStream=
-ListenStream=${port}"
-
-    write_managed_file "$override_file" 0644 "$override_content"
-    run_cmd systemctl daemon-reload
-    run_cmd systemctl restart ssh.socket
-    log_ok "Updated ssh.socket to listen on port ${port}."
-}
-
-_sec_configure_sshd() {
-    local sshd_bin
-    sshd_bin="$(_sec_find_sshd_bin)"
-    if ! is_dry_run && [[ -z "$sshd_bin" && ! -f /etc/ssh/sshd_config ]]; then
-        log_warn "OpenSSH server not found; skipping SSH hardening."
-        return 0
-    fi
-
-    local port="${OPT_SSH_PORT:-22}"
-    validate_port "$port" || die "Invalid SSH port: ${port}"
-
-    local has_user_key=0
-    local has_root_key=0
-    if [[ -n "${OPT_CREATE_USER:-}" ]] && _sec_user_has_valid_key "$OPT_CREATE_USER"; then
-        has_user_key=1
-    fi
-    if _sec_user_has_valid_key "root"; then
-        has_root_key=1
-    fi
-
-    # Anti-lockout check 1: PermitRootLogin
-    local permit_root="prohibit-password"
-    if [[ "${OPT_DISABLE_ROOT_SSH:-0}" -eq 1 ]]; then
-        if [[ -n "${OPT_CREATE_USER:-}" && "$has_user_key" -eq 1 ]]; then
-            permit_root="no"
-        else
-            log_warn "Anti-lockout: refusing to disable root SSH (requires sudo user with valid SSH key). Keeping PermitRootLogin prohibit-password."
-            permit_root="prohibit-password"
-        fi
-    fi
-
-    # Anti-lockout check 2: PasswordAuthentication
-    local password_auth="yes"
-    if [[ "${OPT_DISABLE_PASSWORD_AUTH:-1}" -eq 1 ]]; then
-        local can_login_with_key=0
-        if [[ "$has_user_key" -eq 1 ]]; then
-            can_login_with_key=1
-        elif [[ "$permit_root" != "no" && "$has_root_key" -eq 1 ]]; then
-            can_login_with_key=1
-        fi
-
-        if [[ "$can_login_with_key" -eq 1 ]]; then
-            password_auth="no"
-        else
-            log_warn "Anti-lockout: NO valid SSH public key confirmed for login user(s). Keeping PasswordAuthentication yes!"
-            password_auth="yes"
-        fi
-    fi
-
-    # If PermitRootLogin is prohibit-password while password_auth had to stay yes and root has no key,
-    # allow root password login if no non-root sudo user exists, preventing lockout on fresh root-only VPS
-    if [[ "$password_auth" == "yes" && "$has_root_key" -eq 0 && -z "${OPT_CREATE_USER:-}" ]]; then
-        permit_root="yes"
-        log_warn "Anti-lockout: fresh root-only VPS without SSH key; keeping PermitRootLogin yes until a key is added."
-    fi
-
-    _sec_ensure_sshd_include
-
-    local kbd_directive="ChallengeResponseAuthentication"
-    if _sec_sshd_supports_kbd_interactive; then
-        kbd_directive="KbdInteractiveAuthentication"
-    fi
-
-    # 00- prefix ensures first-match-wins overrides vendor cloud-init drop-ins (e.g. 50-cloud-init.conf)
-    local dropin="/etc/ssh/sshd_config.d/00-vps-init.conf"
-    local cfg_content
-    cfg_content="# Managed by vps-init (${VPS_INIT_VERSION})
-Port ${port}
-PubkeyAuthentication yes
-PasswordAuthentication ${password_auth}
-${kbd_directive} ${password_auth}
-PermitRootLogin ${permit_root}
-MaxAuthTries 4
-ClientAliveInterval 300
-ClientAliveCountMax 2
-X11Forwarding no"
-
-    local had_prev=0
-    local prev_tmp=""
-    if ! is_dry_run && [[ -f "$dropin" ]]; then
-        had_prev=1
-        prev_tmp="$(mktemp)"
-        cp -a "$dropin" "$prev_tmp"
-    fi
-
-    write_managed_file "$dropin" 0644 "$cfg_content"
-
     if ! is_dry_run; then
-        # Ensure privilege separation directory exists before sshd -t
-        mkdir -p /run/sshd
-        if [[ -n "$sshd_bin" ]] && ! "$sshd_bin" -t 2>/dev/null; then
-            log_error "sshd -t configuration test FAILED! Rolling back ${dropin}..."
-            if [[ "$had_prev" -eq 1 && -f "$prev_tmp" ]]; then
-                mv "$prev_tmp" "$dropin"
-            else
-                rm -f "$dropin"
-            fi
-            die "Aborted SSH reconfiguration to protect active access."
-        fi
-        [[ -n "$prev_tmp" ]] && rm -f "$prev_tmp"
-    else
-        log_info "[dry-run] Validate with sshd -t"
+        begin_config_change _ssh_recover "${files[@]}"
     fi
-
-    _sec_configure_ssh_socket_if_needed "$port"
-
-    # Restart/reload SSH daemon
-    if has_systemd; then
-        if systemctl list-unit-files ssh.service >/dev/null 2>&1; then
-            run_cmd systemctl reload-or-restart ssh.service
-        elif systemctl list-unit-files sshd.service >/dev/null 2>&1; then
-            run_cmd systemctl reload-or-restart sshd.service
-        fi
-    elif command -v service >/dev/null 2>&1; then
-        run_cmd service ssh restart || run_cmd service sshd restart || true
-    fi
-
-    log_ok "OpenSSH configured (Port=${port}, PasswordAuth=${password_auth}, PermitRootLogin=${permit_root})."
-    add_summary "SSH      : Port ${port} | PasswordAuth=${password_auth} | PermitRootLogin=${permit_root}"
 }
 
-_sec_configure_ufw() {
-    if [[ "${OPT_ENABLE_UFW:-1}" -ne 1 ]]; then
-        log_info "UFW firewall disabled (--no-ufw)."
-        add_summary "UFW      : disabled"
+_sec_open_ssh_ports() {
+    [[ "$OPT_ENABLE_UFW" == 1 ]] || return 0
+    local port
+    UFW_CHANGED=1
+    for port in $SSH_PORTS; do
+        # An active firewall may intentionally restrict the existing SSH port.
+        # Do not silently broaden that rule to all sources.
+        if [[ "$UFW_WAS_ACTIVE" == 1 && " $SSH_OLD_PORTS " == *" $port "* ]]; then
+            log_info "Keeping existing UFW access policy for SSH $port/tcp."
+        elif ! grep -Eq "^ufw (allow|limit) $port(/tcp)?( |$)" <<< "$UFW_ADDED"; then
+            run_cmd ufw allow "$port/tcp" comment vps-init-ssh
+        fi
+    done
+}
+
+_sec_finish_ufw() {
+    if [[ "$OPT_ENABLE_UFW" != 1 ]]; then
+        add_summary "UFW      : unchanged (--no-ufw)"
         return 0
     fi
-
-    apt_install ufw
-
-    local ssh_port="${OPT_SSH_PORT:-22}"
-    validate_port "$ssh_port" || die "Invalid SSH port for UFW: ${ssh_port}"
-
-    log_info "Configuring UFW rules (SSH ${ssh_port}/tcp + extra ports: ${OPT_UFW_PORTS:-none})..."
-
-    run_cmd ufw default deny incoming
-    run_cmd ufw default allow outgoing
-
-    # Always allow chosen SSH port FIRST before enabling UFW
-    run_cmd ufw allow "${ssh_port}/tcp" comment "SSH (vps-init)"
-
-    local allowed_list=("${ssh_port}/tcp")
-    if [[ -n "${OPT_UFW_PORTS:-}" ]]; then
-        local ufw_items=()
-        IFS=',' read -r -a ufw_items <<< "$OPT_UFW_PORTS"
-        local item spec
-        for item in "${ufw_items[@]}"; do
-            item="$(printf '%s' "$item" | xargs)"
-            [[ -z "$item" ]] && continue
-            validate_ufw_port_spec "$item" || die "Invalid UFW port spec: ${item}"
-            if [[ "$item" =~ ^[0-9]+$ ]]; then
-                spec="${item}/tcp"
+    local port item spec
+    local allowed="" items=()
+    for port in $SSH_PORTS; do allowed+="${allowed:+ }$port/tcp"; done
+    if [[ "$UFW_WAS_ACTIVE" == 0 ]]; then
+        run_cmd ufw default deny incoming
+        run_cmd ufw default allow outgoing
+    fi
+    if [[ -n "$OPT_UFW_PORTS" ]]; then
+        IFS=',' read -r -a items <<< "$OPT_UFW_PORTS"
+        for item in "${items[@]}"; do
+            spec="$(printf '%s' "$item" | xargs)"
+            [[ -n "$spec" ]] || continue
+            if [[ "$spec" == *[!0-9]* ]]; then
+                validate_ufw_port_spec "$spec" || die "Invalid UFW port: $spec"
             else
-                spec="$item"
+                spec+="/tcp"
             fi
-            run_cmd ufw allow "$spec" comment "vps-init"
-            allowed_list+=("$spec")
+            [[ " $allowed " != *" $spec "* ]] || continue
+            run_cmd ufw allow "$spec" comment vps-init
+            allowed+=" $spec"
         done
     fi
-
-    run_cmd ufw --force enable
-    log_ok "UFW enabled. Allowed incoming: ${allowed_list[*]}"
-    add_summary "UFW      : enabled (allowed: ${allowed_list[*]})"
+    if [[ "$OPT_FINALIZE_SSH_PORT" == 1 ]]; then
+        for port in $SSH_OLD_PORTS; do
+            [[ " $allowed " != *" $port/tcp "* ]] || continue
+            if grep -Eq "^ufw allow $port/tcp comment '?vps-init-ssh'?$" <<< "$UFW_ADDED"; then
+                run_cmd ufw --force delete allow "$port/tcp"
+            else
+                log_warn "Check existing firewall rules for old port $port. Unmanaged rules are preserved."
+            fi
+        done
+    fi
+    if [[ "$UFW_WAS_ACTIVE" == 0 ]]; then
+        UFW_ENABLE_ATTEMPTED=1
+        run_cmd ufw --force enable
+    fi
+    if ! is_dry_run; then
+        LC_ALL=C ufw status | grep -Fx 'Status: active' >/dev/null || die "UFW did not become active."
+    fi
+    add_summary "UFW      : enabled (SSH and extra ports: $allowed)"
 }
 
 _sec_configure_fail2ban() {
     if [[ "${OPT_ENABLE_FAIL2BAN:-1}" -ne 1 ]]; then
         log_info "Fail2ban disabled (--no-fail2ban)."
-        add_summary "Fail2ban : disabled"
+        add_summary "Fail2ban : unchanged (--no-fail2ban)"
         return 0
     fi
 
@@ -403,7 +271,7 @@ _sec_configure_fail2ban() {
         apt_install python3-systemd || log_warn "Could not install python3-systemd; Fail2ban will fall back if needed."
     fi
 
-    local ssh_port="${OPT_SSH_PORT:-22}"
+    local ssh_port="${SSH_PORTS// /,}"
     local backend="auto"
     if has_systemd; then
         if is_dry_run || python3 -c "import systemd.journal" >/dev/null 2>&1; then
@@ -439,9 +307,13 @@ port = ${ssh_port}"
 
 run_module_security() {
     log_step "Module 2/5: Security Hardening"
+    _ssh_prepare
     _sec_create_sudo_user
     _sec_configure_ssh_keys
-    _sec_configure_sshd
-    _sec_configure_ufw
+    _sec_begin_network_change
+    _sec_open_ssh_ports
+    _ssh_apply
+    _sec_finish_ufw
+    if ! is_dry_run; then commit_config_change; fi
     _sec_configure_fail2ban
 }

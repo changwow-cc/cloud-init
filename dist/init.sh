@@ -5,7 +5,7 @@
 set -Eeuo pipefail
 
 # Injected by scripts/build.sh when bundled
-VPS_INIT_VERSION="${VPS_INIT_VERSION:-3ebc97c}"
+VPS_INIT_VERSION="${VPS_INIT_VERSION:-0.1.0-rc.1}"
 
 # Resolve directory when running directly from src/main.sh (not used in bundled dist/init.sh)
 _resolve_script_dir() {
@@ -191,7 +191,13 @@ init_backup_dir() {
     if [[ -n "$VPS_INIT_BACKUP_DIR" ]]; then
         return 0
     fi
-    VPS_INIT_BACKUP_DIR="${VPS_INIT_BACKUP_ROOT:-/var/backups/vps-init}/${VPS_INIT_START_TS}"
+    local root="${VPS_INIT_BACKUP_ROOT:-/var/backups/vps-init}"
+    if is_dry_run; then
+        VPS_INIT_BACKUP_DIR="$root/$VPS_INIT_START_TS"
+    else
+        (umask 077 && mkdir -p "$root")
+        VPS_INIT_BACKUP_DIR="$(mktemp -d "$root/$VPS_INIT_START_TS.XXXXXXXX")"
+    fi
 }
 
 backup_file() {
@@ -216,6 +222,57 @@ backup_file() {
     log_info "Backed up ${src} -> ${dest}"
 }
 
+# A failed service reconfiguration must also undo newly created files. Keep
+# the on-disk backups for inspection even after a successful rollback.
+CHANGE_FILES=()
+CHANGE_RECOVER=""
+
+begin_config_change() {
+    local recover="$1" file
+    shift
+    [[ -z "$CHANGE_RECOVER" ]] || die "Nested configuration changes are unsupported."
+    init_backup_dir
+    CHANGE_FILES=()
+    for file in "$@"; do
+        [[ "$file" == /* && ! -L "$file" && ( ! -e "$file" || -f "$file" ) ]] \
+            || die "Refusing to replace non-regular file: $file"
+        backup_file "$file"
+        CHANGE_FILES+=("$file")
+    done
+    CHANGE_RECOVER="$recover"
+    trap 'rollback_config_change "$?"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
+}
+
+commit_config_change() {
+    trap - EXIT INT TERM HUP
+    CHANGE_RECOVER=""
+    CHANGE_FILES=()
+}
+
+rollback_config_change() {
+    local status="$1" file saved failed=0
+    trap - EXIT INT TERM HUP
+    set +e
+    log_error "Configuration failed. Restoring files from $VPS_INIT_BACKUP_DIR"
+    for file in "${CHANGE_FILES[@]}"; do
+        saved="${VPS_INIT_BACKUP_DIR}${file}"
+        if [[ -f "$saved" ]]; then
+            cp -a "$saved" "$file" || failed=1
+        else
+            rm -f -- "$file" || failed=1
+        fi
+    done
+    "$CHANGE_RECOVER" || failed=1
+    if (( failed )); then
+        log_error "Rollback incomplete! Keep this session open and check the service and backups."
+    fi
+    (( status != 0 )) || status=1
+    exit "$status"
+}
+
 # --- Idempotent file write helpers ---
 # Write full file atomically with backup if changed
 write_managed_file() {
@@ -229,7 +286,8 @@ write_managed_file() {
     fi
 
     local tmp
-    tmp="$(mktemp)"
+    mkdir -p "$(dirname "$target")"
+    tmp="$(mktemp "${target}.tmp.XXXXXXXX")"
     printf '%s\n' "$content" > "$tmp"
 
     if [[ -f "$target" ]] && cmp -s "$tmp" "$target"; then
@@ -241,12 +299,10 @@ write_managed_file() {
 
     if [[ -e "$target" ]]; then
         backup_file "$target"
-    else
-        mkdir -p "$(dirname "$target")"
     fi
 
+    chmod "$mode" "$tmp"
     mv "$tmp" "$target"
-    chmod "$mode" "$target"
     log_ok "Updated ${target}"
 }
 
@@ -260,9 +316,12 @@ ensure_managed_block() {
     local block_id="$2"
     local content="$3"
     local owner="${4:-}"
+    local prefix="${5:-#}"
 
-    local start_marker="# >>> vps-init: ${block_id} >>>"
-    local end_marker="# <<< vps-init: ${block_id} <<<"
+    local start_marker="$prefix >>> vps-init: ${block_id} >>>"
+    local end_marker="$prefix <<< vps-init: ${block_id} <<<"
+    local old_start="# >>> vps-init: ${block_id} >>>"
+    local old_end="# <<< vps-init: ${block_id} <<<"
 
     if is_dry_run; then
         log_info "[dry-run] Ensure managed block '${block_id}' in ${target}"
@@ -283,6 +342,11 @@ ensure_managed_block() {
         printf '%s\n' "$end_marker"
     } > "$tmp_block"
 
+    # Migrate old Vim blocks that used invalid shell-style comments.
+    if grep -Fqx "$old_start" "$target" && grep -Fqx "$old_end" "$target"; then
+        start_marker="$old_start"
+        end_marker="$old_end"
+    fi
     if grep -Fqx "$start_marker" "$target" && grep -Fqx "$end_marker" "$target"; then
         awk -v start="$start_marker" -v end="$end_marker" -v block_file="$tmp_block" '
             $0 == start {
@@ -327,7 +391,7 @@ detect_current_ssh_port() {
     if [[ -f /etc/ssh/sshd_config ]]; then
         # Check sshd -T if available and running as root
         if command -v sshd >/dev/null 2>&1 && [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
-            port="$(sshd -T 2>/dev/null | awk '$1 == "port" { print $2; exit }')"
+            port="$(sshd -T 2>/dev/null | awk '$1 == "port" && !found++ { print $2 }' || true)"
         fi
         if [[ -z "$port" ]]; then
             port="$(awk 'tolower($1) == "port" && $2 ~ /^[0-9]+$/ { print $2; exit }' /etc/ssh/sshd_config 2>/dev/null || true)"
@@ -340,10 +404,10 @@ detect_current_ssh_port() {
 detect_server_ip() {
     local ip=""
     if command -v ip >/dev/null 2>&1; then
-        ip="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i=="src") {print $(i+1); exit}}')"
+        ip="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i=="src") {print $(i+1); exit}}' || true)"
     fi
     if [[ -z "$ip" ]]; then
-        ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
+        ip="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
     fi
     printf '%s\n' "${ip:-<YOUR_VPS_IP>}"
 }
@@ -355,7 +419,7 @@ detect_server_ip() {
 
 validate_port() {
     local port="$1"
-    [[ "$port" =~ ^[0-9]+$ ]] || return 1
+    [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] || return 1
     (( port >= 1 && port <= 65535 )) || return 1
     return 0
 }
@@ -409,6 +473,7 @@ validate_hostname() {
 validate_timezone() {
     local tz="$1"
     [[ -n "$tz" ]] || return 1
+    [[ "/$tz/" != *"/../"* && "/$tz/" != *"/./"* ]] || return 1
     [[ "$tz" =~ ^[A-Za-z0-9._+-]+(/[A-Za-z0-9._+-]+)*$ ]] || return 1
     if [[ -d /usr/share/zoneinfo ]]; then
         [[ -f "/usr/share/zoneinfo/${tz}" ]] || return 1
@@ -416,24 +481,19 @@ validate_timezone() {
     return 0
 }
 
-# Validate a single SSH public key line (supports optional key options prefix)
+# Only plain OpenSSH keys can serve as login credentials here. In particular,
+# a forced command in authorized_keys need not permit an interactive login.
 validate_ssh_pubkey_line() {
     local line="$1"
-    # Trim leading/trailing spaces
-    line="$(printf '%s' "$line" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
-    [[ -z "$line" || "$line" == \#* ]] && return 1
-
-    # Match standard OpenSSH public key type + base64 blob
-    if [[ "$line" =~ (^|[[:space:]])(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)[[:space:]]+[A-Za-z0-9+/]{16,}={0,3}([[:space:]].*)?$ ]]; then
-        return 0
-    fi
-    return 1
+    [[ "$line" != *$'\n'* && "$line" != *$'\r'* ]] || return 1
+    [[ "$line" =~ ^[[:space:]]*(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)[[:space:]]+([A-Za-z0-9+/]+={0,2})([[:space:]].*)?$ ]] || return 1
+    ssh-keygen -l -f - <<< "${BASH_REMATCH[1]} ${BASH_REMATCH[3]}" >/dev/null 2>&1
 }
 
 # Normalize swap spec: auto | off | <MB> | <N>M | <N>G  -> prints auto | off | <MB>
 normalize_swap_spec() {
-    local raw="${1,,}"
-    raw="$(printf '%s' "$raw" | xargs)"
+    local raw
+    raw="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | xargs)"
     case "$raw" in
         auto|"")
             printf 'auto\n'
@@ -444,12 +504,12 @@ normalize_swap_spec() {
             return 0
             ;;
     esac
-    if [[ "$raw" =~ ^([0-9]+)[mM]?$ ]]; then
+    if [[ "$raw" =~ ^([1-9][0-9]{0,4})[mM]?$ ]]; then
         local mb="${BASH_REMATCH[1]}"
         (( mb >= 128 && mb <= 65536 )) || return 1
         printf '%s\n' "$mb"
         return 0
-    elif [[ "$raw" =~ ^([0-9]+)[gG]$ ]]; then
+    elif [[ "$raw" =~ ^([1-9][0-9]?)[gG]$ ]]; then
         local gb="${BASH_REMATCH[1]}"
         local mb=$(( gb * 1024 ))
         (( mb >= 128 && mb <= 65536 )) || return 1
@@ -459,37 +519,357 @@ normalize_swap_spec() {
     return 1
 }
 
-validate_ip_address() {
+validate_ipv4() {
     local ip="$1"
-    # IPv4 check
     if [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
         local octets=()
         IFS='.' read -r -a octets <<< "$ip"
         local o
         for o in "${octets[@]}"; do
+            [[ "$o" == 0 || "$o" != 0* ]] || return 1
             (( 10#$o >= 0 && 10#$o <= 255 )) || return 1
         done
-        return 0
-    fi
-    # Basic IPv6 check (contains at least two colons and valid hex/colon chars)
-    if [[ "$ip" =~ ^[0-9a-fA-F:]+$ && "$ip" == *:*:* ]]; then
         return 0
     fi
     return 1
 }
 
+validate_ip_address() {
+    local ip="$1" part compressed=0
+    local groups=()
+    if [[ "$ip" != *:* ]]; then
+        validate_ipv4 "$ip"
+        return $?
+    fi
+    if [[ "$ip" == *.* ]]; then
+        validate_ipv4 "${ip##*:}" || return 1
+        ip="${ip%:*}:0:0"
+    fi
+    [[ "$ip" =~ ^[0-9a-fA-F:]+$ && "$ip" != *:::* ]] || return 1
+    [[ "$ip" != :* || "$ip" == ::* ]] || return 1
+    [[ "$ip" != *: || "$ip" == *:: ]] || return 1
+    if [[ "$ip" == *::* ]]; then
+        [[ "${ip#*::}" != *::* ]] || return 1
+        compressed=1
+        ip="${ip/::/:}"
+        ip="${ip#:}"
+        ip="${ip%:}"
+    fi
+    [[ -n "$ip" ]] || return 0
+    IFS=: read -r -a groups <<< "$ip"
+    for part in "${groups[@]}"; do
+        [[ "$part" =~ ^[0-9A-Fa-f]{1,4}$ ]] || return 1
+    done
+    (( (compressed && ${#groups[@]} < 8) || (!compressed && ${#groups[@]} == 8) ))
+}
+
 validate_dns_list() {
     local raw="$1"
     [[ -z "$raw" ]] && return 0
+    [[ "$raw" != *, && "$raw" != *$'\n'* ]] || return 1
     local items=()
     IFS=',' read -r -a items <<< "$raw"
     local item
     for item in "${items[@]}"; do
         item="$(printf '%s' "$item" | xargs)"
-        [[ -z "$item" ]] && continue
+        [[ -n "$item" ]] || return 1
         validate_ip_address "$item" || return 1
     done
     return 0
+}
+
+# ============================================================================
+# BUNDLED: src/lib/ssh.sh
+# ============================================================================
+# Stage SSH port migrations. No service is restarted until the candidate
+# configuration has passed both syntax and effective-policy checks.
+SSH_MAIN=/etc/ssh/sshd_config
+SSH_DROPIN=/etc/ssh/sshd_config.d/00-vps-init.conf
+SSH_SOCKET_FILE=/etc/systemd/system/ssh.socket.d/zz-vps-init.conf
+SSHD_BIN=""
+SSH_BEFORE=""
+SSH_OLD_PORTS=""
+SSH_PORTS=""
+SSH_PORT_EXPLICIT=0
+SSH_SOCKET=0
+SSH_PORT_CHANGE=0
+SSH_RELOAD_ATTEMPTED=0
+
+_ssh_value() {
+    awk -v field="$2" '$1 == field { $1=""; sub(/^ /, ""); print; exit }' <<< "$1"
+}
+
+_ssh_ports() {
+    awk '$1 == "port" && !seen[$2]++ { print $2 }' <<< "$1" | paste -sd ' ' -
+}
+
+_ssh_socket_ports() {
+    # systemd reports one or more "address:port (Stream)" pairs.
+    systemctl show --property=Listen --value ssh.socket | awk '
+        { for (i=2; i<=NF; i++) if ($i=="(Stream)") {
+            p=$(i-1); sub(/^.*:/, "", p)
+            if (p ~ /^[0-9]+$/ && !seen[p]++) print p
+        }}' | paste -sd ' ' -
+}
+
+_ssh_listening() {
+    local port="$1" listeners
+    listeners="$(ss -H -lntp "sport = :$port")" || return 2
+    [[ "$listeners" == *'"sshd"'* ]] && return 0
+    [[ "$SSH_SOCKET" == 1 && "$listeners" == *'"systemd",pid=1,'* && " $(_ssh_socket_ports) " == *" $port "* ]]
+}
+
+_ssh_wait_for_port() {
+    local port="$1" state="$2" current
+    for _ in 1 2 3 4 5; do
+        current=closed
+        if _ssh_listening "$port"; then
+            current=listening
+        elif [[ $? != 1 ]]; then
+            log_error "Cannot inspect TCP listeners on $port."
+            return 1
+        fi
+        if [[ "$current" == "$state" ]]; then return 0; fi
+        sleep 1
+    done
+    log_error "Expected SSH port $port to be $state."
+    return 1
+}
+
+_ssh_plan_ports() {
+    local port
+    SSH_PORTS="$OPT_SSH_PORT"
+    SSH_PORT_CHANGE=0
+    for port in $SSH_OLD_PORTS; do
+        validate_port "$port" || die "Invalid current SSH port: $port"
+        if [[ "$port" != "$OPT_SSH_PORT" ]]; then
+            if [[ "$OPT_FINALIZE_SSH_PORT" == 1 ]]; then
+                SSH_PORT_CHANGE=1
+            else
+                SSH_PORTS+=" $port"
+            fi
+        fi
+    done
+    if [[ " $SSH_OLD_PORTS " != *" $OPT_SSH_PORT "* ]]; then
+        [[ "$OPT_FINALIZE_SSH_PORT" != 1 ]] || die "First add and test the new SSH port without --finalize-ssh-port."
+        SSH_PORT_CHANGE=1
+    fi
+}
+
+_ssh_prepare() {
+    SSH_SOCKET=0
+    SSH_RELOAD_ATTEMPTED=0
+    if is_dry_run; then
+        SSH_OLD_PORTS="$(detect_current_ssh_port)"
+        SSH_BEFORE=""
+        if [[ -f "$SSH_MAIN" && "$EUID" == 0 ]] && command -v sshd >/dev/null; then
+            SSH_BEFORE="$(sshd -T 2>/dev/null || true)"
+            if [[ -n "$SSH_BEFORE" ]]; then SSH_OLD_PORTS="$(_ssh_ports "$SSH_BEFORE")"; fi
+        fi
+    else
+        SSHD_BIN="$(command -v sshd || true)"
+        [[ -x "$SSHD_BIN" && -f "$SSH_MAIN" ]] || die "OpenSSH server is required for the security module."
+        mkdir -p /run/sshd
+        "$SSHD_BIN" -t || die "Current sshd config is invalid. No SSH or firewall changes made."
+        SSH_BEFORE="$("$SSHD_BIN" -T)"
+        SSH_OLD_PORTS="$(_ssh_ports "$SSH_BEFORE")"
+        if ! command -v ss >/dev/null 2>&1; then apt_install iproute2; fi
+    fi
+    if has_systemd && systemctl is-active --quiet ssh.socket; then
+        SSH_SOCKET=1
+        SSH_OLD_PORTS="$(_ssh_socket_ports)"
+    fi
+    [[ -n "$SSH_OLD_PORTS" ]] || die "Could not determine active SSH ports."
+    if [[ "$SSH_PORT_EXPLICIT" == 0 ]]; then
+        OPT_SSH_PORT="${SSH_OLD_PORTS%% *}"
+    fi
+    _ssh_plan_ports
+    if [[ "$SSH_PORT_CHANGE" == 1 && "$SSH_SOCKET" == 1 ]]; then
+        # Never turn an address-specific socket into a wildcard listener.
+        if ! systemctl show --property=Listen --value ssh.socket | awk '
+            { for (i=2; i<=NF; i++) if ($i=="(Stream)" && $(i-1) !~ /^((\[::\]|0\.0\.0\.0|\*):)?[0-9]+$/) exit 1 }'; then
+            die "Custom ssh.socket listen addresses detected. Change these manually."
+        fi
+    fi
+    if ! is_dry_run; then
+        local listeners
+        if [[ -n "${SSH_CONNECTION:-}" && " $SSH_OLD_PORTS " != *" ${SSH_CONNECTION##* } "* ]]; then
+            die "Current session uses a port outside the detected SSH config. Check service overrides first."
+        fi
+        if [[ "$OPT_FINALIZE_SSH_PORT" == 1 ]]; then
+            _ssh_listening "$OPT_SSH_PORT" || die "Tested SSH port is not listening."
+            if [[ -n "${SSH_CONNECTION:-}" && "${SSH_CONNECTION##* }" != "$OPT_SSH_PORT" ]]; then
+                die "Run --finalize-ssh-port from a session on the tested port."
+            fi
+        elif [[ "$SSH_PORT_CHANGE" == 1 ]]; then
+            listeners="$(ss -H -lnt "sport = :$OPT_SSH_PORT")"
+            [[ -z "$listeners" ]] || die "Port $OPT_SSH_PORT is already in use."
+        fi
+    fi
+    if [[ "$SSH_PORTS" == *" "* ]]; then
+        log_warn "Keeping SSH ports $SSH_PORTS. Test $OPT_SSH_PORT before using --finalize-ssh-port."
+    fi
+}
+
+_ssh_enable_include() {
+    # Avoid activating unrelated snippets on systems without the default Include.
+    if grep -Fqx "Include $SSH_DROPIN" "$SSH_MAIN" || grep -Eiq '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/(\*|00-vps-init)\.conf([[:space:]]|$)' "$SSH_MAIN"; then
+        return 0
+    fi
+    local tmp
+    tmp="$(mktemp "${SSH_MAIN}.tmp.XXXXXXXX")"
+    cp -p "$SSH_MAIN" "$tmp"
+    { printf 'Include %s\n' "$SSH_DROPIN"; cat "$SSH_MAIN"; } > "$tmp"
+    mv "$tmp" "$SSH_MAIN"
+}
+
+_ssh_render_config() {
+    local port kbd=KbdInteractiveAuthentication
+    if [[ "$SSH_BEFORE" == *challengeresponseauthentication* && "$SSH_BEFORE" != *kbdinteractiveauthentication* ]]; then
+        kbd=ChallengeResponseAuthentication
+    fi
+    printf '# Managed by vps-init (%s)\n' "$VPS_INIT_VERSION"
+    for port in $SSH_PORTS; do printf 'Port %s\n' "$port"; done
+    # Preserve earlier managed decisions, including on a plain second run.
+    # Unmanaged options stay with the administrator or distribution defaults.
+    if [[ -f "$SSH_DROPIN" ]]; then
+        awk -v pw="$OPT_DISABLE_PASSWORD_AUTH" -v root="$OPT_DISABLE_ROOT_SSH" '
+            tolower($1)=="pubkeyauthentication" ||
+            (!pw && tolower($1) ~ /^(passwordauthentication|kbdinteractiveauthentication|challengeresponseauthentication)$/) ||
+            (!root && tolower($1)=="permitrootlogin") { print }
+        ' "$SSH_DROPIN"
+    fi
+    if [[ "$OPT_DISABLE_PASSWORD_AUTH" == 1 ]]; then
+        printf 'PasswordAuthentication no\n%s no\n' "$kbd"
+    fi
+    if [[ "$OPT_DISABLE_ROOT_SSH" == 1 ]]; then
+        printf 'PermitRootLogin no\n'
+    fi
+    printf '%s\n' 'MaxAuthTries 4' 'ClientAliveInterval 300' 'ClientAliveCountMax 2' 'X11Forwarding no'
+}
+
+_ssh_verify_policy() {
+    local after="$1" field expected port ports
+    ports="$(_ssh_ports "$after")"
+    for port in $SSH_PORTS; do
+        [[ " $ports " == *" $port "* ]] || die "sshd ignored requested Port $port."
+    done
+    if [[ "$OPT_FINALIZE_SSH_PORT" == 1 && "$ports" != "$OPT_SSH_PORT" ]]; then
+        die "Another SSH config still sets Port ($ports). Review it before retiring old listeners."
+    fi
+    for field in passwordauthentication kbdinteractiveauthentication challengeresponseauthentication permitrootlogin pubkeyauthentication; do
+        expected="$(_ssh_value "$SSH_BEFORE" "$field")"
+        [[ -n "$expected" ]] || continue
+        case "$field" in
+            passwordauthentication|kbdinteractiveauthentication|challengeresponseauthentication)
+                if [[ "$OPT_DISABLE_PASSWORD_AUTH" == 1 ]]; then expected=no; fi ;;
+            permitrootlogin)
+                if [[ "$OPT_DISABLE_ROOT_SSH" == 1 ]]; then expected=no; fi ;;
+        esac
+        [[ "$(_ssh_value "$after" "$field")" == "$expected" ]] || die "Unexpected effective SSH setting: $field. Check Include order."
+    done
+}
+
+_ssh_verify_key_login() {
+    local user="${OPT_CREATE_USER:-root}" addr laddr cfg paths home methods
+    _sec_user_has_valid_key "$user" || die "No verified supplied key in $user's authorized_keys."
+    read -r addr _ laddr _ <<< "${SSH_CONNECTION:-127.0.0.1 0 127.0.0.1 0}"
+    cfg="$("$SSHD_BIN" -T -C "user=$user,host=$addr,addr=$addr,laddr=$laddr,lport=$OPT_SSH_PORT")"
+    [[ "$(_ssh_value "$cfg" pubkeyauthentication)" == yes ]] || die "Public key login is disabled for $user."
+    methods="$(_ssh_value "$cfg" authenticationmethods)"
+    [[ "$methods" == any || " $methods " == *" publickey "* ]] || die "Additional authentication is required for $user."
+    paths=" $(_ssh_value "$cfg" authorizedkeysfile) "
+    home="$(_sec_get_home_dir "$user")"
+    [[ "$paths" == *" .ssh/authorized_keys "* || "$paths" == *" %h/.ssh/authorized_keys "* || "$paths" == *" $home/.ssh/authorized_keys "* ]] \
+        || die "sshd does not read the installed authorized_keys for $user."
+    if [[ "$OPT_DISABLE_PASSWORD_AUTH" == 1 ]]; then
+        [[ "$(_ssh_value "$cfg" passwordauthentication)" == no ]] || die "A Match block overrides password policy."
+        if grep -Eq '^(kbdinteractiveauthentication|challengeresponseauthentication) yes$' <<< "$cfg"; then
+            die "A Match block overrides keyboard-interactive policy."
+        fi
+    fi
+    if [[ "$user" == root ]]; then
+        case "$(_ssh_value "$cfg" permitrootlogin)" in
+            yes|without-password|prohibit-password) ;;
+            *) die "Root cannot log in with this key. Use a non-root user instead." ;;
+        esac
+    elif [[ "$OPT_DISABLE_ROOT_SSH" == 1 ]]; then
+        sudo -n -u "$user" -- /usr/bin/sudo -n /usr/bin/true || die "Passwordless sudo check failed for $user."
+        local root_cfg
+        root_cfg="$("$SSHD_BIN" -T -C "user=root,host=$addr,addr=$addr,laddr=$laddr,lport=$OPT_SSH_PORT")"
+        [[ "$(_ssh_value "$root_cfg" permitrootlogin)" == no ]] || die "A Match block overrides root login policy."
+    fi
+    if grep -Eq '^(allowusers|denyusers|allowgroups|denygroups) ' <<< "$cfg" || [[ "$(_ssh_value "$cfg" forcecommand)" != none ]]; then
+        die "Custom SSH access restrictions require manual review before disabling login methods."
+    fi
+}
+
+_ssh_reload() {
+    if has_systemd; then
+        if [[ "$SSH_SOCKET" == 1 && "$SSH_PORT_CHANGE" == 1 ]]; then
+            systemctl daemon-reload && systemctl restart ssh.socket ssh.service
+        else
+            systemctl reload-or-restart ssh.service
+        fi
+    else
+        service ssh reload || service ssh restart
+    fi
+}
+
+_ssh_recover() {
+    local failed=0 port
+    if [[ "$SSH_RELOAD_ATTEMPTED" == 1 ]]; then
+        "$SSHD_BIN" -t && _ssh_reload || failed=1
+        for port in $SSH_OLD_PORTS; do
+            _ssh_wait_for_port "$port" listening || failed=1
+        done
+    fi
+    if [[ "$OPT_ENABLE_UFW" == 1 && "$UFW_CHANGED" == 1 ]]; then
+        if [[ "$UFW_WAS_ACTIVE" == 1 ]]; then
+            ufw reload || failed=1
+        elif [[ "$UFW_ENABLE_ATTEMPTED" == 1 ]]; then
+            ufw --force disable || failed=1
+        fi
+    fi
+    return "$failed"
+}
+
+_ssh_apply() {
+    local content port socket_cfg after
+    content="$(_ssh_render_config)"
+    if ! is_dry_run; then _ssh_enable_include; fi
+    write_managed_file "$SSH_DROPIN" 0644 "$content"
+    if [[ "$SSH_SOCKET" == 1 && "$SSH_PORT_CHANGE" == 1 ]]; then
+        socket_cfg=$'[Socket]\nListenStream='
+        for port in $SSH_PORTS; do socket_cfg+=$'\n'"ListenStream=$port"; done
+        write_managed_file "$SSH_SOCKET_FILE" 0644 "$socket_cfg"
+    fi
+    if is_dry_run; then
+        log_info "[dry-run] Validate sshd -t / -T, reload SSH and verify listeners: $SSH_PORTS"
+    else
+        "$SSHD_BIN" -t || die "sshd configuration test failed."
+        after="$("$SSHD_BIN" -T)"
+        _ssh_verify_policy "$after"
+        if [[ "$OPT_DISABLE_PASSWORD_AUTH" == 1 || "$OPT_DISABLE_ROOT_SSH" == 1 ]]; then
+            _ssh_verify_key_login
+        fi
+        SSH_RELOAD_ATTEMPTED=1
+        _ssh_reload || die "SSH reload failed."
+        for port in $SSH_PORTS; do
+            _ssh_wait_for_port "$port" listening
+        done
+        if [[ "$OPT_FINALIZE_SSH_PORT" == 1 ]]; then
+            for port in $SSH_OLD_PORTS; do
+                if [[ "$port" != "$OPT_SSH_PORT" ]]; then
+                    _ssh_wait_for_port "$port" closed
+                fi
+            done
+        fi
+    fi
+    local pw=unchanged root=unchanged
+    if [[ "$OPT_DISABLE_PASSWORD_AUTH" == 1 ]]; then pw=no; fi
+    if [[ "$OPT_DISABLE_ROOT_SSH" == 1 ]]; then root=no; fi
+    add_summary "SSH      : Port $SSH_PORTS | PasswordAuth=$pw | PermitRootLogin=$root"
 }
 
 # ============================================================================
@@ -652,7 +1032,7 @@ run_whiptail_wizard() {
 
         while true; do
             val="$(_whiptail --inputbox \
-                "Paste SSH public key (optional, e.g. 'ssh-ed25519 AAAA...').\nLeave empty to use existing authorized_keys.\nAnti-lockout: password login is ONLY disabled if a valid key exists." \
+                "Paste a plain OpenSSH public key (optional).\nLeave empty to keep existing access. Test a new login before disabling passwords or root." \
                 13 "$TUI_WIDTH" "$OPT_SSH_KEYS")" || _tui_cancel_abort
             val="$(printf '%s' "$val" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
             if [[ -z "$val" ]] || validate_ssh_pubkey_line "$val"; then
@@ -662,7 +1042,8 @@ run_whiptail_wizard() {
             _tui_msgbox "SSH public key format looks invalid.\nExpected ssh-ed25519 / ssh-rsa / ecdsa-sha2-* / sk-* public key."
         done
 
-        local st_ufw="OFF" st_f2b="OFF" st_nopw="OFF" st_noroot="OFF"
+        local st_ufw="OFF" st_f2b="OFF" st_nopw="OFF" st_noroot="OFF" st_rootkey="OFF"
+        [[ "$OPT_INSTALL_ROOT_KEY" -eq 1 ]] && st_rootkey="ON"
         [[ "$OPT_ENABLE_UFW" -eq 1 ]] && st_ufw="ON"
         [[ "$OPT_ENABLE_FAIL2BAN" -eq 1 ]] && st_f2b="ON"
         [[ "$OPT_DISABLE_PASSWORD_AUTH" -eq 1 ]] && st_nopw="ON"
@@ -670,14 +1051,16 @@ run_whiptail_wizard() {
 
         selection="$(_whiptail --checklist \
             "Security hardening options (Space: toggle):" \
-            16 "$TUI_WIDTH" 4 \
+            18 "$TUI_WIDTH" 5 \
             "ufw"         "Enable UFW firewall (auto-allows SSH port ${OPT_SSH_PORT})" "$st_ufw" \
             "fail2ban"    "Install & enable Fail2ban (protects SSH port ${OPT_SSH_PORT})" "$st_f2b" \
-            "no_password" "Disable SSH password login (only if valid key confirmed)" "$st_nopw" \
+            "root_key"    "Also install the supplied public key for root" "$st_rootkey" \
+            "no_password" "Disable passwords (test supplied key first)" "$st_nopw" \
             "no_root_ssh" "Completely disable root SSH login (requires sudo user + key)" "$st_noroot")" \
             || _tui_cancel_abort
 
-        OPT_ENABLE_UFW=0; OPT_ENABLE_FAIL2BAN=0; OPT_DISABLE_PASSWORD_AUTH=0; OPT_DISABLE_ROOT_SSH=0
+        OPT_ENABLE_UFW=0; OPT_ENABLE_FAIL2BAN=0; OPT_DISABLE_PASSWORD_AUTH=0; OPT_DISABLE_ROOT_SSH=0; OPT_INSTALL_ROOT_KEY=0
+        [[ "$selection" == *'"root_key"'* ]] && OPT_INSTALL_ROOT_KEY=1
         [[ "$selection" == *'"ufw"'* ]] && OPT_ENABLE_UFW=1
         [[ "$selection" == *'"fail2ban"'* ]] && OPT_ENABLE_FAIL2BAN=1
         [[ "$selection" == *'"no_password"'* ]] && OPT_DISABLE_PASSWORD_AUTH=1
@@ -711,6 +1094,11 @@ run_whiptail_wizard() {
             fi
             _tui_msgbox "Invalid DNS IP list: '${val}'. Enter valid IPv4/IPv6 addresses separated by commas."
         done
+    fi
+
+    if _ui_existing_user_needs_consent; then
+        _whiptail --defaultno --yesno "Account $OPT_CREATE_USER exists. Allow changes including passwordless sudo (security) or Docker access (docker)?" 12 "$TUI_WIDTH" || _tui_cancel_abort
+        OPT_ALLOW_EXISTING_USER=1
     fi
 
     # 5. Final confirmation summary
@@ -747,7 +1135,7 @@ _prompt_yn() {
     local reply=""
     printf '%s (%s): ' "$prompt" "$hint" >/dev/tty
     IFS= read -r reply </dev/tty || _tui_cancel_abort
-    reply="${reply,,}"
+    reply="$(printf '%s' "$reply" | tr '[:upper:]' '[:lower:]')"
     [[ -z "$reply" ]] && reply="$default"
     [[ "$reply" == "y" || "$reply" == "yes" ]]
 }
@@ -816,7 +1204,10 @@ run_text_wizard() {
             done
         fi
         _prompt_yn "Install & enable Fail2ban?" "$( [[ "$OPT_ENABLE_FAIL2BAN" -eq 1 ]] && echo y || echo n )" && OPT_ENABLE_FAIL2BAN=1 || OPT_ENABLE_FAIL2BAN=0
-        _prompt_yn "Disable SSH password auth (only if valid key confirmed)?" "$( [[ "$OPT_DISABLE_PASSWORD_AUTH" -eq 1 ]] && echo y || echo n )" && OPT_DISABLE_PASSWORD_AUTH=1 || OPT_DISABLE_PASSWORD_AUTH=0
+        if [[ -n "$OPT_SSH_KEYS" ]]; then
+            _prompt_yn "Install the public key for root?" "$( [[ "$OPT_INSTALL_ROOT_KEY" -eq 1 ]] && echo y || echo n )" && OPT_INSTALL_ROOT_KEY=1 || OPT_INSTALL_ROOT_KEY=0
+        fi
+        _prompt_yn "Disable SSH passwords (test the supplied key first)?" "$( [[ "$OPT_DISABLE_PASSWORD_AUTH" -eq 1 ]] && echo y || echo n )" && OPT_DISABLE_PASSWORD_AUTH=1 || OPT_DISABLE_PASSWORD_AUTH=0
         _prompt_yn "Completely disable root SSH login?" "$( [[ "$OPT_DISABLE_ROOT_SSH" -eq 1 ]] && echo y || echo n )" && OPT_DISABLE_ROOT_SSH=1 || OPT_DISABLE_ROOT_SSH=0
     fi
 
@@ -829,8 +1220,16 @@ run_text_wizard() {
         done
     fi
 
+    if _ui_existing_user_needs_consent; then
+        _prompt_yn "Modify existing $OPT_CREATE_USER including passwordless sudo (security) or Docker access (docker)?" n || _tui_cancel_abort
+        OPT_ALLOW_EXISTING_USER=1
+    fi
     printf '\n%s\n\n' "$(format_plan_summary)" >/dev/tty
     _prompt_yn "Proceed with initialization?" "y" || _tui_cancel_abort
+}
+
+_ui_existing_user_needs_consent() {
+    [[ -n "$OPT_CREATE_USER" && "$OPT_ALLOW_EXISTING_USER" != 1 ]] && validate_username "$OPT_CREATE_USER" && id "$OPT_CREATE_USER" >/dev/null 2>&1
 }
 
 run_interactive_ui() {
@@ -867,7 +1266,8 @@ format_plan_summary() {
         local f2b_desc="off"
         [[ "$OPT_ENABLE_FAIL2BAN" -eq 1 ]] && f2b_desc="ON (SSH:${OPT_SSH_PORT})"
         out+="\n  SSH       : Port=${OPT_SSH_PORT}, User=${OPT_CREATE_USER:-<none>}, Key=$( [[ -n "$OPT_SSH_KEYS" ]] && echo provided || echo existing )"
-        out+="\n  Auth      : DisablePass=$( [[ "$OPT_DISABLE_PASSWORD_AUTH" -eq 1 ]] && echo yes-if-key || echo no ), DisableRoot=$( [[ "$OPT_DISABLE_ROOT_SSH" -eq 1 ]] && echo yes-if-user+key || echo no )"
+        out+="\n  Auth      : DisablePass=$OPT_DISABLE_PASSWORD_AUTH, DisableRoot=$OPT_DISABLE_ROOT_SSH, RootKey=$OPT_INSTALL_ROOT_KEY"
+        out+="\n  Access    : FinalizePort=$OPT_FINALIZE_SSH_PORT, ExistingUser=$OPT_ALLOW_EXISTING_USER"
         out+="\n  Firewall  : UFW=${ufw_desc}, Fail2ban=${f2b_desc}"
     fi
     if [[ "$MOD_NETWORK" -eq 1 ]]; then
@@ -1017,6 +1417,22 @@ _system_calc_auto_swap_mb() {
     printf '%s\n' "$target_mb"
 }
 
+_system_create_swapfile() {
+    local fstype="$1" size_mb="$2" file="$3"
+    # btrfs-progs creates a preallocated NOCOW file and formats it as swap.
+    if [[ "$fstype" == btrfs ]]; then
+        if ! command -v btrfs >/dev/null || ! btrfs filesystem mkswapfile --size "${size_mb}M" "$file"; then
+            log_warn "Btrfs swap requires a supported filesystem and 'btrfs filesystem mkswapfile'."
+            return 1
+        fi
+        return 0
+    fi
+    if ! command -v fallocate >/dev/null || ! fallocate -l "${size_mb}M" "$file" 2>/dev/null; then
+        dd if=/dev/zero of="$file" bs=1M count="$size_mb" status=none || return 1
+    fi
+    chmod 0600 "$file" && mkswap "$file" >/dev/null
+}
+
 _system_setup_swap() {
     local mode="${OPT_SWAP_MODE:-auto}"
     if [[ "$mode" == "off" ]]; then
@@ -1034,11 +1450,19 @@ _system_setup_swap() {
         return 0
     fi
 
+    if [[ -L /swapfile || ( -e /swapfile && ! -f /swapfile ) ]]; then
+        log_warn "Refusing to touch a non-regular /swapfile."
+        return 0
+    fi
     if [[ -f /swapfile ]]; then
         log_info "/swapfile already exists; activating if needed."
         if ! is_dry_run; then
             chmod 0600 /swapfile
-            swapon /swapfile 2>/dev/null || true
+            if ! swapon /swapfile; then
+                log_warn "Existing /swapfile could not be activated. Preserved it unchanged."
+                add_summary "Swap     : existing file inactive"
+                return 0
+            fi
         fi
         add_summary "Swap     : existing /swapfile"
         return 0
@@ -1065,27 +1489,14 @@ _system_setup_swap() {
 
     local fstype
     fstype="$(stat -f -c %T / 2>/dev/null || echo unknown)"
-    local created=0
-
-    # On btrfs, fallocate swapfiles need NOCOW; dd is safest across virtualized filesystems
-    if [[ "$fstype" != "btrfs" ]] && command -v fallocate >/dev/null 2>&1; then
-        if fallocate -l "${size_mb}M" /swapfile 2>/dev/null; then
-            created=1
-        fi
-    fi
-
-    if [[ "$created" -eq 0 ]]; then
-        dd if=/dev/zero of=/swapfile bs=1M count="$size_mb" status=none
-    fi
-
-    chmod 0600 /swapfile
-    if ! mkswap /swapfile >/dev/null; then
+    if ! _system_create_swapfile "$fstype" "$size_mb" /swapfile; then
         rm -f /swapfile
-        log_warn "mkswap failed on /swapfile (container/VZ environment may restrict swap); skipping."
+        log_warn "Unable to create a usable swapfile. Skipping swap."
         add_summary "Swap     : unsupported in this environment"
         return 0
     fi
 
+    chmod 0600 /swapfile
     if ! swapon /swapfile 2>/dev/null; then
         rm -f /swapfile
         log_warn "swapon failed (container/VZ kernel may forbid swap); removed /swapfile."
@@ -1135,31 +1546,34 @@ _sec_get_home_dir() {
     fi
 }
 
+_sec_check_existing_user() {
+    local user="$1" uid shell
+    [[ "$OPT_ALLOW_EXISTING_USER" == 1 ]] \
+        || die "User '$user' already exists. Confirm the account before using --allow-existing-user (NOPASSWD sudo with security)."
+    uid="$(id -u "$user")"
+    shell="$(getent passwd "$user" | cut -d: -f7)"
+    [[ "$uid" -ge 1000 && "$uid" -ne 65534 && -x "$shell" && "$shell" != */nologin && "$shell" != */false ]] \
+        || die "Refusing to grant privileges to a system or non-login account: $user"
+}
+
+_sec_key_present() {
+    local file="$1" key="$2" kind blob
+    read -r kind blob _ <<< "$key"
+    awk -v kind="$kind" -v blob="$blob" '
+        $1 == kind && $2 == blob { found=1 }
+        END { exit !found }
+    ' "$file"
+}
+
 _sec_user_has_valid_key() {
-    local user="$1"
-    local home
-    home="$(_sec_get_home_dir "$user")"
-    local auth_file="${home}/.ssh/authorized_keys"
-
-    if [[ -r "$auth_file" ]]; then
-        local line
-        while IFS= read -r line || [[ -n "$line" ]]; do
-            if validate_ssh_pubkey_line "$line"; then
-                return 0
-            fi
-        done < "$auth_file"
-    fi
-
-    # In dry-run mode, if user passed a valid key that would be written to this user, count it
-    if is_dry_run && [[ -n "${OPT_SSH_KEYS:-}" ]]; then
-        local kline
-        while IFS= read -r kline || [[ -n "$kline" ]]; do
-            if validate_ssh_pubkey_line "$kline"; then
-                return 0
-            fi
-        done <<< "$OPT_SSH_KEYS"
-    fi
-
+    local file line
+    file="$(_sec_get_home_dir "$1")/.ssh/authorized_keys"
+    [[ -r "$file" && ! -L "$file" ]] || return 1
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if validate_ssh_pubkey_line "$line" && _sec_key_present "$file" "$line"; then
+            return 0
+        fi
+    done <<< "$OPT_SSH_KEYS"
     return 1
 }
 
@@ -1171,6 +1585,7 @@ _sec_create_sudo_user() {
     apt_install sudo
 
     if id "$user" >/dev/null 2>&1; then
+        _sec_check_existing_user "$user"
         log_info "User '${user}' already exists; ensuring sudo group membership."
     else
         log_info "Creating user '${user}'..."
@@ -1224,6 +1639,8 @@ _sec_install_keys_for_user() {
         return 0
     fi
 
+    [[ -d "$home" && ! -L "$home" && ! -L "$ssh_dir" && ! -L "$auth_file" && ( ! -e "$auth_file" || -f "$auth_file" ) ]] \
+        || die "Unsafe or missing home/SSH path for '$user'."
     mkdir -p "$ssh_dir"
     chmod 0700 "$ssh_dir"
     touch "$auth_file"
@@ -1234,18 +1651,25 @@ _sec_install_keys_for_user() {
     while IFS= read -r line || [[ -n "$line" ]]; do
         line="$(printf '%s' "$line" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
         [[ -z "$line" || "$line" == \#* ]] && continue
-        if ! validate_ssh_pubkey_line "$line"; then
-            log_warn "Skipping invalid SSH public key line."
-            continue
-        fi
-        if ! grep -Fqx "$line" "$auth_file"; then
+        validate_ssh_pubkey_line "$line" || die "Invalid SSH key for '$user'."
+        if ! _sec_key_present "$auth_file" "$line"; then
+            # Never add an unrestricted duplicate of a key with options.
+            local kind blob
+            read -r kind blob _ <<< "$line"
+            if grep -Fq -- "$blob" "$auth_file"; then
+                die "This key already occurs in a restricted or commented entry for '$user'. Review it manually."
+            fi
             backup_file "$auth_file"
+            if [[ -s "$auth_file" && -n "$(tail -c 1 "$auth_file")" ]]; then
+                printf '\n' >> "$auth_file"
+            fi
             printf '%s\n' "$line" >> "$auth_file"
+            _sec_key_present "$auth_file" "$line" || die "Could not verify the installed key for '$user'."
             added=$(( added + 1 ))
         fi
     done <<< "$keys_raw"
 
-    chown -R "${user}:${user}" "$ssh_dir"
+    chown "${user}:" "$ssh_dir" "$auth_file"
     chmod 0700 "$ssh_dir"
     chmod 0600 "$auth_file"
 
@@ -1263,251 +1687,106 @@ _sec_configure_ssh_keys() {
         _sec_install_keys_for_user "$OPT_CREATE_USER" "$OPT_SSH_KEYS"
     fi
 
-    # Install for root as well unless root SSH is explicitly disabled with a valid sudo user
-    if [[ "${OPT_DISABLE_ROOT_SSH:-0}" -ne 1 || -z "${OPT_CREATE_USER:-}" ]]; then
+    if [[ "$OPT_INSTALL_ROOT_KEY" == 1 ]]; then
         _sec_install_keys_for_user "root" "$OPT_SSH_KEYS"
     fi
 }
 
-_sec_find_sshd_bin() {
-    if command -v sshd >/dev/null 2>&1; then
-        command -v sshd
-    elif [[ -x /usr/sbin/sshd ]]; then
-        printf '/usr/sbin/sshd\n'
-    elif [[ -x /sbin/sshd ]]; then
-        printf '/sbin/sshd\n'
-    fi
-}
+UFW_WAS_ACTIVE=0
+UFW_CHANGED=0
+UFW_ENABLE_ATTEMPTED=0
+UFW_ADDED=""
+UFW_FILES=(/etc/ufw/user.rules /etc/ufw/user6.rules /etc/ufw/ufw.conf /etc/default/ufw)
 
-_sec_sshd_supports_kbd_interactive() {
-    # OpenSSH 8.7+ replaced ChallengeResponseAuthentication with KbdInteractiveAuthentication
-    local sshd_bin
-    sshd_bin="$(_sec_find_sshd_bin)"
-    if [[ -n "$sshd_bin" ]]; then
-        if "$sshd_bin" -T 2>/dev/null | grep -qi '^kbdinteractiveauthentication '; then
-            return 0
+_sec_begin_network_change() {
+    local files=("$SSH_MAIN" "$SSH_DROPIN") status
+    if [[ "$SSH_SOCKET" == 1 && "$SSH_PORT_CHANGE" == 1 ]]; then
+        files+=("$SSH_SOCKET_FILE")
+    fi
+    if [[ "$OPT_ENABLE_UFW" == 1 ]]; then
+        apt_install ufw
+        files+=("${UFW_FILES[@]}")
+        if ! is_dry_run; then
+            status="$(LC_ALL=C ufw status)"
+            case "$status" in
+                'Status: active'*) UFW_WAS_ACTIVE=1 ;;
+                'Status: inactive'*) UFW_WAS_ACTIVE=0 ;;
+                *) die "Cannot determine UFW state." ;;
+            esac
+            UFW_ADDED="$(LC_ALL=C ufw show added)"
         fi
     fi
-    return 1
-}
-
-_sec_ensure_sshd_include() {
-    local main_cfg="/etc/ssh/sshd_config"
-    [[ -f "$main_cfg" ]] || return 0
-
-    if grep -Eq '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf' "$main_cfg"; then
-        return 0
-    fi
-
-    if is_dry_run; then
-        log_info "[dry-run] Prepend 'Include /etc/ssh/sshd_config.d/*.conf' to ${main_cfg}"
-        return 0
-    fi
-
-    backup_file "$main_cfg"
-    local tmp
-    tmp="$(mktemp)"
-    {
-        printf 'Include /etc/ssh/sshd_config.d/*.conf\n'
-        cat "$main_cfg"
-    } > "$tmp"
-    mv "$tmp" "$main_cfg"
-    chmod 0644 "$main_cfg"
-    log_ok "Enabled /etc/ssh/sshd_config.d/*.conf include in ${main_cfg}."
-}
-
-_sec_configure_ssh_socket_if_needed() {
-    local port="$1"
-    has_systemd || return 0
-
-    local socket_active=0
-    if systemctl is-active --quiet ssh.socket 2>/dev/null || systemctl is-enabled --quiet ssh.socket 2>/dev/null; then
-        socket_active=1
-    fi
-    [[ "$socket_active" -eq 1 ]] || return 0
-
-    log_info "Detected systemd ssh.socket activation; configuring override for port ${port}..."
-    local override_file="/etc/systemd/system/ssh.socket.d/override.conf"
-    local override_content
-    override_content="[Socket]
-ListenStream=
-ListenStream=${port}"
-
-    write_managed_file "$override_file" 0644 "$override_content"
-    run_cmd systemctl daemon-reload
-    run_cmd systemctl restart ssh.socket
-    log_ok "Updated ssh.socket to listen on port ${port}."
-}
-
-_sec_configure_sshd() {
-    local sshd_bin
-    sshd_bin="$(_sec_find_sshd_bin)"
-    if ! is_dry_run && [[ -z "$sshd_bin" && ! -f /etc/ssh/sshd_config ]]; then
-        log_warn "OpenSSH server not found; skipping SSH hardening."
-        return 0
-    fi
-
-    local port="${OPT_SSH_PORT:-22}"
-    validate_port "$port" || die "Invalid SSH port: ${port}"
-
-    local has_user_key=0
-    local has_root_key=0
-    if [[ -n "${OPT_CREATE_USER:-}" ]] && _sec_user_has_valid_key "$OPT_CREATE_USER"; then
-        has_user_key=1
-    fi
-    if _sec_user_has_valid_key "root"; then
-        has_root_key=1
-    fi
-
-    # Anti-lockout check 1: PermitRootLogin
-    local permit_root="prohibit-password"
-    if [[ "${OPT_DISABLE_ROOT_SSH:-0}" -eq 1 ]]; then
-        if [[ -n "${OPT_CREATE_USER:-}" && "$has_user_key" -eq 1 ]]; then
-            permit_root="no"
-        else
-            log_warn "Anti-lockout: refusing to disable root SSH (requires sudo user with valid SSH key). Keeping PermitRootLogin prohibit-password."
-            permit_root="prohibit-password"
-        fi
-    fi
-
-    # Anti-lockout check 2: PasswordAuthentication
-    local password_auth="yes"
-    if [[ "${OPT_DISABLE_PASSWORD_AUTH:-1}" -eq 1 ]]; then
-        local can_login_with_key=0
-        if [[ "$has_user_key" -eq 1 ]]; then
-            can_login_with_key=1
-        elif [[ "$permit_root" != "no" && "$has_root_key" -eq 1 ]]; then
-            can_login_with_key=1
-        fi
-
-        if [[ "$can_login_with_key" -eq 1 ]]; then
-            password_auth="no"
-        else
-            log_warn "Anti-lockout: NO valid SSH public key confirmed for login user(s). Keeping PasswordAuthentication yes!"
-            password_auth="yes"
-        fi
-    fi
-
-    # If PermitRootLogin is prohibit-password while password_auth had to stay yes and root has no key,
-    # allow root password login if no non-root sudo user exists, preventing lockout on fresh root-only VPS
-    if [[ "$password_auth" == "yes" && "$has_root_key" -eq 0 && -z "${OPT_CREATE_USER:-}" ]]; then
-        permit_root="yes"
-        log_warn "Anti-lockout: fresh root-only VPS without SSH key; keeping PermitRootLogin yes until a key is added."
-    fi
-
-    _sec_ensure_sshd_include
-
-    local kbd_directive="ChallengeResponseAuthentication"
-    if _sec_sshd_supports_kbd_interactive; then
-        kbd_directive="KbdInteractiveAuthentication"
-    fi
-
-    # 00- prefix ensures first-match-wins overrides vendor cloud-init drop-ins (e.g. 50-cloud-init.conf)
-    local dropin="/etc/ssh/sshd_config.d/00-vps-init.conf"
-    local cfg_content
-    cfg_content="# Managed by vps-init (${VPS_INIT_VERSION})
-Port ${port}
-PubkeyAuthentication yes
-PasswordAuthentication ${password_auth}
-${kbd_directive} ${password_auth}
-PermitRootLogin ${permit_root}
-MaxAuthTries 4
-ClientAliveInterval 300
-ClientAliveCountMax 2
-X11Forwarding no"
-
-    local had_prev=0
-    local prev_tmp=""
-    if ! is_dry_run && [[ -f "$dropin" ]]; then
-        had_prev=1
-        prev_tmp="$(mktemp)"
-        cp -a "$dropin" "$prev_tmp"
-    fi
-
-    write_managed_file "$dropin" 0644 "$cfg_content"
-
     if ! is_dry_run; then
-        # Ensure privilege separation directory exists before sshd -t
-        mkdir -p /run/sshd
-        if [[ -n "$sshd_bin" ]] && ! "$sshd_bin" -t 2>/dev/null; then
-            log_error "sshd -t configuration test FAILED! Rolling back ${dropin}..."
-            if [[ "$had_prev" -eq 1 && -f "$prev_tmp" ]]; then
-                mv "$prev_tmp" "$dropin"
-            else
-                rm -f "$dropin"
-            fi
-            die "Aborted SSH reconfiguration to protect active access."
-        fi
-        [[ -n "$prev_tmp" ]] && rm -f "$prev_tmp"
-    else
-        log_info "[dry-run] Validate with sshd -t"
+        begin_config_change _ssh_recover "${files[@]}"
     fi
-
-    _sec_configure_ssh_socket_if_needed "$port"
-
-    # Restart/reload SSH daemon
-    if has_systemd; then
-        if systemctl list-unit-files ssh.service >/dev/null 2>&1; then
-            run_cmd systemctl reload-or-restart ssh.service
-        elif systemctl list-unit-files sshd.service >/dev/null 2>&1; then
-            run_cmd systemctl reload-or-restart sshd.service
-        fi
-    elif command -v service >/dev/null 2>&1; then
-        run_cmd service ssh restart || run_cmd service sshd restart || true
-    fi
-
-    log_ok "OpenSSH configured (Port=${port}, PasswordAuth=${password_auth}, PermitRootLogin=${permit_root})."
-    add_summary "SSH      : Port ${port} | PasswordAuth=${password_auth} | PermitRootLogin=${permit_root}"
 }
 
-_sec_configure_ufw() {
-    if [[ "${OPT_ENABLE_UFW:-1}" -ne 1 ]]; then
-        log_info "UFW firewall disabled (--no-ufw)."
-        add_summary "UFW      : disabled"
+_sec_open_ssh_ports() {
+    [[ "$OPT_ENABLE_UFW" == 1 ]] || return 0
+    local port
+    UFW_CHANGED=1
+    for port in $SSH_PORTS; do
+        # An active firewall may intentionally restrict the existing SSH port.
+        # Do not silently broaden that rule to all sources.
+        if [[ "$UFW_WAS_ACTIVE" == 1 && " $SSH_OLD_PORTS " == *" $port "* ]]; then
+            log_info "Keeping existing UFW access policy for SSH $port/tcp."
+        elif ! grep -Eq "^ufw (allow|limit) $port(/tcp)?( |$)" <<< "$UFW_ADDED"; then
+            run_cmd ufw allow "$port/tcp" comment vps-init-ssh
+        fi
+    done
+}
+
+_sec_finish_ufw() {
+    if [[ "$OPT_ENABLE_UFW" != 1 ]]; then
+        add_summary "UFW      : unchanged (--no-ufw)"
         return 0
     fi
-
-    apt_install ufw
-
-    local ssh_port="${OPT_SSH_PORT:-22}"
-    validate_port "$ssh_port" || die "Invalid SSH port for UFW: ${ssh_port}"
-
-    log_info "Configuring UFW rules (SSH ${ssh_port}/tcp + extra ports: ${OPT_UFW_PORTS:-none})..."
-
-    run_cmd ufw default deny incoming
-    run_cmd ufw default allow outgoing
-
-    # Always allow chosen SSH port FIRST before enabling UFW
-    run_cmd ufw allow "${ssh_port}/tcp" comment "SSH (vps-init)"
-
-    local allowed_list=("${ssh_port}/tcp")
-    if [[ -n "${OPT_UFW_PORTS:-}" ]]; then
-        local ufw_items=()
-        IFS=',' read -r -a ufw_items <<< "$OPT_UFW_PORTS"
-        local item spec
-        for item in "${ufw_items[@]}"; do
-            item="$(printf '%s' "$item" | xargs)"
-            [[ -z "$item" ]] && continue
-            validate_ufw_port_spec "$item" || die "Invalid UFW port spec: ${item}"
-            if [[ "$item" =~ ^[0-9]+$ ]]; then
-                spec="${item}/tcp"
+    local port item spec
+    local allowed="" items=()
+    for port in $SSH_PORTS; do allowed+="${allowed:+ }$port/tcp"; done
+    if [[ "$UFW_WAS_ACTIVE" == 0 ]]; then
+        run_cmd ufw default deny incoming
+        run_cmd ufw default allow outgoing
+    fi
+    if [[ -n "$OPT_UFW_PORTS" ]]; then
+        IFS=',' read -r -a items <<< "$OPT_UFW_PORTS"
+        for item in "${items[@]}"; do
+            spec="$(printf '%s' "$item" | xargs)"
+            [[ -n "$spec" ]] || continue
+            if [[ "$spec" == *[!0-9]* ]]; then
+                validate_ufw_port_spec "$spec" || die "Invalid UFW port: $spec"
             else
-                spec="$item"
+                spec+="/tcp"
             fi
-            run_cmd ufw allow "$spec" comment "vps-init"
-            allowed_list+=("$spec")
+            [[ " $allowed " != *" $spec "* ]] || continue
+            run_cmd ufw allow "$spec" comment vps-init
+            allowed+=" $spec"
         done
     fi
-
-    run_cmd ufw --force enable
-    log_ok "UFW enabled. Allowed incoming: ${allowed_list[*]}"
-    add_summary "UFW      : enabled (allowed: ${allowed_list[*]})"
+    if [[ "$OPT_FINALIZE_SSH_PORT" == 1 ]]; then
+        for port in $SSH_OLD_PORTS; do
+            [[ " $allowed " != *" $port/tcp "* ]] || continue
+            if grep -Eq "^ufw allow $port/tcp comment '?vps-init-ssh'?$" <<< "$UFW_ADDED"; then
+                run_cmd ufw --force delete allow "$port/tcp"
+            else
+                log_warn "Check existing firewall rules for old port $port. Unmanaged rules are preserved."
+            fi
+        done
+    fi
+    if [[ "$UFW_WAS_ACTIVE" == 0 ]]; then
+        UFW_ENABLE_ATTEMPTED=1
+        run_cmd ufw --force enable
+    fi
+    if ! is_dry_run; then
+        LC_ALL=C ufw status | grep -Fx 'Status: active' >/dev/null || die "UFW did not become active."
+    fi
+    add_summary "UFW      : enabled (SSH and extra ports: $allowed)"
 }
 
 _sec_configure_fail2ban() {
     if [[ "${OPT_ENABLE_FAIL2BAN:-1}" -ne 1 ]]; then
         log_info "Fail2ban disabled (--no-fail2ban)."
-        add_summary "Fail2ban : disabled"
+        add_summary "Fail2ban : unchanged (--no-fail2ban)"
         return 0
     fi
 
@@ -1517,7 +1796,7 @@ _sec_configure_fail2ban() {
         apt_install python3-systemd || log_warn "Could not install python3-systemd; Fail2ban will fall back if needed."
     fi
 
-    local ssh_port="${OPT_SSH_PORT:-22}"
+    local ssh_port="${SSH_PORTS// /,}"
     local backend="auto"
     if has_systemd; then
         if is_dry_run || python3 -c "import systemd.journal" >/dev/null 2>&1; then
@@ -1553,10 +1832,14 @@ port = ${ssh_port}"
 
 run_module_security() {
     log_step "Module 2/5: Security Hardening"
+    _ssh_prepare
     _sec_create_sudo_user
     _sec_configure_ssh_keys
-    _sec_configure_sshd
-    _sec_configure_ufw
+    _sec_begin_network_change
+    _sec_open_ssh_ports
+    _ssh_apply
+    _sec_finish_ufw
+    if ! is_dry_run; then commit_config_change; fi
     _sec_configure_fail2ban
 }
 
@@ -1723,7 +2006,7 @@ _tools_install_packages() {
 _tools_apply_configs_for_home() {
     local user="$1"
     local home="$2"
-    local owner="${user}:${user}"
+    local owner="${user}:"
 
     local bash_block
     bash_block='export HISTSIZE=10000
@@ -1777,7 +2060,7 @@ set -g status-fg colour136
 set -g status-right "%Y-%m-%d %H:%M %Z"'
 
     ensure_managed_block "${home}/.bashrc" "bash" "$bash_block" "$owner"
-    ensure_managed_block "${home}/.vimrc" "vim" "$vim_block" "$owner"
+    ensure_managed_block "${home}/.vimrc" "vim" "$vim_block" "$owner" '"'
     ensure_managed_block "${home}/.tmux.conf" "tmux" "$tmux_block" "$owner"
 }
 
@@ -1873,57 +2156,70 @@ _docker_install_engine() {
     log_ok "Docker Engine and Compose v2 installed."
 }
 
+DOCKER_DAEMON_FILE=/etc/docker/daemon.json
+DOCKER_WAS_ACTIVE=0
+DOCKER_LOG_RESULT=""
+
+_docker_recover() {
+    if [[ "$DOCKER_WAS_ACTIVE" == 1 ]]; then
+        systemctl restart docker && systemctl is-active --quiet docker
+    fi
+}
+
 _docker_configure_daemon() {
-    local max_size="${OPT_DOCKER_LOG_MAX_SIZE:-20m}"
-    local max_file="${OPT_DOCKER_LOG_MAX_FILE:-3}"
-    local daemon_file="/etc/docker/daemon.json"
-
+    local max_size="$OPT_DOCKER_LOG_MAX_SIZE" max_file="$OPT_DOCKER_LOG_MAX_FILE"
+    local daemon_file="$DOCKER_DAEMON_FILE" base_json='{}' driver merged_json tmp
     apt_install jq
-
+    DOCKER_LOG_RESULT="logs ${max_size}x${max_file} for new containers"
     if is_dry_run; then
-        log_info "[dry-run] Merge log-driver=json-file (max-size=${max_size}, max-file=${max_file}) into ${daemon_file}"
+        log_info "[dry-run] Configure json-file log rotation if compatible ($max_size x $max_file)"
         return 0
     fi
 
-    mkdir -p /etc/docker
-    local base_json="{}"
     if [[ -s "$daemon_file" ]]; then
-        if jq empty "$daemon_file" >/dev/null 2>&1; then
-            base_json="$(cat "$daemon_file")"
-        else
-            log_warn "Existing ${daemon_file} is not valid JSON; backing up and replacing."
-            backup_file "$daemon_file"
-            base_json="{}"
-        fi
+        base_json="$(jq -e -s 'if length == 1 and (.[0] | type == "object") then .[0] else error("Expected one JSON object") end' "$daemon_file")" \
+            || die "Invalid $daemon_file. Existing file left untouched."
+    fi
+    driver="$(jq -r '.["log-driver"] // "json-file"' <<< "$base_json")"
+    if [[ "$driver" != json-file ]]; then
+        DOCKER_LOG_RESULT="preserved $driver logging"
+        log_warn "Docker uses $driver. Keeping its existing driver and options."
+        return 0
+    fi
+    merged_json="$(jq --arg ms "$max_size" --arg mf "$max_file" '
+        .["log-driver"] = "json-file" |
+        .["log-opts"] = ((.["log-opts"] // {}) + {"max-size": $ms, "max-file": $mf})
+    ' <<< "$base_json")" || die "Invalid Docker logging options. File left untouched."
+    if [[ -f "$daemon_file" ]] && jq -e --argjson wanted "$merged_json" '. == $wanted' "$daemon_file" >/dev/null; then
+        log_info "Docker logging already configured."
+        if has_systemd; then systemctl enable --now docker; fi
+        return 0
     fi
 
-    local merged_json
-    merged_json="$(printf '%s\n' "$base_json" | jq \
-        --arg ms "$max_size" \
-        --arg mf "$max_file" \
-        '. + {"log-driver": "json-file", "log-opts": ((.["log-opts"] // {}) + {"max-size": $ms, "max-file": $mf})}')"
-
-    local changed=0
-    local tmp
-    tmp="$(mktemp)"
+    mkdir -p "$(dirname "$daemon_file")"
+    tmp="$(mktemp "${daemon_file}.tmp.XXXXXXXX")"
+    if [[ -f "$daemon_file" ]]; then
+        cp -p "$daemon_file" "$tmp"
+    fi
     printf '%s\n' "$merged_json" > "$tmp"
-    if [[ ! -f "$daemon_file" ]] || ! cmp -s "$tmp" "$daemon_file"; then
-        backup_file "$daemon_file"
-        mv "$tmp" "$daemon_file"
-        chmod 0644 "$daemon_file"
-        changed=1
-        log_ok "Configured Docker log rotation in ${daemon_file} (${max_size} x ${max_file})."
-    else
-        rm -f "$tmp"
-        log_info "Docker daemon.json already configured."
-    fi
-
-    if has_systemd; then
-        run_cmd systemctl enable docker
-        if [[ "$changed" -eq 1 ]] || ! systemctl is-active --quiet docker 2>/dev/null; then
-            run_cmd systemctl restart docker
+    if command -v dockerd >/dev/null && dockerd --help 2>&1 | grep -F -- '--validate' >/dev/null; then
+        if ! dockerd --validate --config-file "$tmp"; then
+            rm -f "$tmp"
+            die "Docker rejected the candidate config. Existing file left untouched."
         fi
     fi
+
+    DOCKER_WAS_ACTIVE=0
+    if has_systemd && systemctl is-active --quiet docker; then DOCKER_WAS_ACTIVE=1; fi
+    begin_config_change _docker_recover "$daemon_file"
+    mv "$tmp" "$daemon_file"
+    if has_systemd; then
+        systemctl restart docker
+        systemctl is-active --quiet docker || die "Docker did not become active."
+        systemctl enable docker
+    fi
+    commit_config_change
+    log_ok "Configured Docker log rotation for new containers ($max_size x $max_file)."
 }
 
 _docker_grant_user_access() {
@@ -1952,8 +2248,8 @@ run_module_docker() {
     else
         local ver compose_ver
         ver="$(docker --version 2>/dev/null | awk '{print $3}' | tr -d ',' || echo installed)"
-        compose_ver="$(docker compose version --short 2>/dev/null || echo installed)"
-        add_summary "Docker   : ${ver} | Compose ${compose_ver} | logs ${OPT_DOCKER_LOG_MAX_SIZE}x${OPT_DOCKER_LOG_MAX_FILE}"
+        compose_ver="$(docker compose version --short 2>/dev/null || echo unavailable)"
+        add_summary "Docker   : ${ver} | Compose ${compose_ver} | $DOCKER_LOG_RESULT"
     fi
 }
 
@@ -1976,10 +2272,13 @@ OPT_HOSTNAME="${VPS_INIT_HOSTNAME:-}"
 OPT_SWAP_MODE="${VPS_INIT_SWAP:-auto}"
 
 OPT_CREATE_USER="${VPS_INIT_USER:-}"
+OPT_ALLOW_EXISTING_USER="${VPS_INIT_ALLOW_EXISTING_USER:-0}"
 OPT_SSH_PORT="${VPS_INIT_SSH_PORT:-}"
 OPT_SSH_KEYS="${VPS_INIT_SSH_KEY:-}"
-OPT_DISABLE_PASSWORD_AUTH="${VPS_INIT_DISABLE_PASSWORD_AUTH:-1}"
+OPT_INSTALL_ROOT_KEY="${VPS_INIT_INSTALL_ROOT_KEY:-0}"
+OPT_DISABLE_PASSWORD_AUTH="${VPS_INIT_DISABLE_PASSWORD_AUTH:-0}"
 OPT_DISABLE_ROOT_SSH="${VPS_INIT_DISABLE_ROOT_SSH:-0}"
+OPT_FINALIZE_SSH_PORT="${VPS_INIT_FINALIZE_SSH_PORT:-0}"
 OPT_ENABLE_UFW="${VPS_INIT_ENABLE_UFW:-1}"
 OPT_UFW_PORTS="${VPS_INIT_UFW_PORTS:-80,443}"
 OPT_ENABLE_FAIL2BAN="${VPS_INIT_ENABLE_FAIL2BAN:-1}"
@@ -2024,11 +2323,15 @@ Module 1 - System Base:
       --no-apt-upgrade       Skip apt-get upgrade
 
 Module 2 - Security Hardening:
-      --ssh-port PORT        SSH listen port (auto-allowed in UFW & synced to Fail2ban)
+      --ssh-port PORT        Add SSH port and keep current ports during migration
+      --finalize-ssh-port    Retire old managed listeners after testing --ssh-port
       --user NAME            Create non-root user with passwordless sudo
-      --ssh-key KEY          SSH public key string (repeatable)
-      --keep-password-auth   Do not disable SSH password authentication
-      --disable-root-ssh     Set PermitRootLogin no (requires --user and valid SSH key)
+      --allow-existing-user  Permit changes to an existing user, including NOPASSWD sudo
+      --ssh-key KEY          Plain OpenSSH public key (repeatable, targets --user)
+      --install-root-key     Explicitly install --ssh-key for root too
+      --keep-password-auth   Preserve current authentication settings (default)
+      --disable-password-auth  Disable password and keyboard-interactive with --ssh-key
+      --disable-root-ssh     Set PermitRootLogin no (requires --user and --ssh-key)
       --ufw-ports LIST       Extra UFW ports besides SSH (default: 80,443; empty for SSH only)
       --no-ufw               Disable UFW firewall setup
       --no-fail2ban          Disable Fail2ban installation & setup
@@ -2058,7 +2361,7 @@ _apply_modules_csv() {
     IFS=',' read -r -a items <<< "$csv"
     local item
     for item in "${items[@]}"; do
-        item="$(printf '%s' "${item,,}" | xargs)"
+        item="$(printf '%s' "$item" | tr '[:upper:]' '[:lower:]' | xargs)"
         case "$item" in
             system)   MOD_SYSTEM=1 ;;
             security) MOD_SECURITY=1 ;;
@@ -2123,6 +2426,10 @@ parse_args() {
                 OPT_SSH_PORT="$2"
                 shift 2
                 ;;
+            --finalize-ssh-port) OPT_FINALIZE_SSH_PORT=1; shift ;;
+            --allow-existing-user) OPT_ALLOW_EXISTING_USER=1; shift ;;
+            --install-root-key) OPT_INSTALL_ROOT_KEY=1; shift ;;
+            --disable-password-auth) OPT_DISABLE_PASSWORD_AUTH=1; shift ;;
             --user)
                 [[ $# -ge 2 ]] || die "--user requires a value"
                 OPT_CREATE_USER="$2"
@@ -2130,6 +2437,7 @@ parse_args() {
                 ;;
             --ssh-key)
                 [[ $# -ge 2 ]] || die "--ssh-key requires a value"
+                [[ -n "$2" ]] || die "--ssh-key is empty. Check the public key file."
                 if [[ -n "$OPT_SSH_KEYS" ]]; then
                     OPT_SSH_KEYS+=$'\n'"$2"
                 else
@@ -2219,12 +2527,30 @@ validate_all_options() {
             || die "Invalid --swap value: '${OPT_SWAP_MODE}' (use auto, off, 1G, 2G, or MB 128-65536)"
     fi
 
+    if [[ -n "$OPT_CREATE_USER" ]]; then
+        validate_username "$OPT_CREATE_USER" || die "Invalid --user: '${OPT_CREATE_USER}'"
+        if id "$OPT_CREATE_USER" >/dev/null 2>&1; then
+            _sec_check_existing_user "$OPT_CREATE_USER"
+        elif [[ "$MOD_SECURITY" -ne 1 ]]; then
+            die "--user requires the security module to create a new account."
+        elif [[ -z "$OPT_SSH_KEYS" ]]; then
+            log_warn "No public key supplied. The new account will have no password. Keep using your current login."
+        fi
+    fi
+
     if [[ "$MOD_SECURITY" -eq 1 ]]; then
         validate_port "$OPT_SSH_PORT" || die "Invalid --ssh-port: '${OPT_SSH_PORT}'"
-        if [[ -n "$OPT_CREATE_USER" ]]; then
-            validate_username "$OPT_CREATE_USER" || die "Invalid --user: '${OPT_CREATE_USER}'"
+        if [[ "$OPT_DISABLE_ROOT_SSH" == 1 ]]; then
+            [[ -n "$OPT_CREATE_USER" && "$OPT_INSTALL_ROOT_KEY" == 0 ]] \
+                || die "--disable-root-ssh needs --user and cannot be combined with --install-root-key."
+        fi
+        if [[ "$OPT_DISABLE_ROOT_SSH" == 1 || "$OPT_DISABLE_PASSWORD_AUTH" == 1 || "$OPT_INSTALL_ROOT_KEY" == 1 ]]; then
+            [[ -n "$OPT_SSH_KEYS" ]] || die "SSH authentication changes require an explicit --ssh-key."
         fi
         if [[ -n "$OPT_SSH_KEYS" ]]; then
+            [[ -n "$OPT_CREATE_USER" || "$OPT_INSTALL_ROOT_KEY" == 1 ]] \
+                || die "Supply --user for --ssh-key or explicitly select --install-root-key."
+            command -v ssh-keygen >/dev/null || die "Install openssh-client to verify public keys."
             local line has_any_valid=0
             while IFS= read -r line || [[ -n "$line" ]]; do
                 line="$(printf '%s' "$line" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
@@ -2242,19 +2568,28 @@ validate_all_options() {
     if [[ "$MOD_NETWORK" -eq 1 ]]; then
         validate_dns_list "$OPT_DNS_SERVERS" || die "Invalid --dns list: '${OPT_DNS_SERVERS}'"
     fi
+    if [[ "$MOD_DOCKER" -eq 1 ]]; then
+        [[ "$OPT_DOCKER_LOG_MAX_SIZE" =~ ^[1-9][0-9]{0,8}[kKmMgG]?$ ]] \
+            || die "--docker-log-size requires a positive size such as 20m."
+        [[ "$OPT_DOCKER_LOG_MAX_FILE" =~ ^[1-9][0-9]{0,8}$ ]] \
+            || die "--docker-log-files requires a positive integer."
+    fi
 }
 
 print_final_report() {
     local ip
     ip="$(detect_server_ip)"
-    local login_user="${OPT_CREATE_USER:-root}"
+    local login_user="${SUDO_USER:-root}"
+    if [[ -n "$OPT_SSH_KEYS" ]]; then
+        login_user="${OPT_CREATE_USER:-root}"
+    fi
 
     printf '\n%s============================================================%s\n' "$C_GREEN" "$C_RESET"
     printf '%s VPS Initialization Complete (%s)%s\n' "$C_BOLD" "$VPS_INIT_VERSION" "$C_RESET"
     printf '%s============================================================%s\n' "$C_GREEN" "$C_RESET"
 
     local item
-    for item in "${VPS_INIT_SUMMARY[@]}"; do
+    for item in ${VPS_INIT_SUMMARY[@]+"${VPS_INIT_SUMMARY[@]}"}; do
         printf '  %s\n' "$item"
     done
 
@@ -2282,6 +2617,11 @@ print_final_report() {
 
 main() {
     parse_args "$@"
+    SSH_PORT_EXPLICIT=0
+    if [[ -n "$OPT_SSH_PORT" ]]; then SSH_PORT_EXPLICIT=1; fi
+    if [[ "$OPT_FINALIZE_SSH_PORT" == 1 && -z "$OPT_SSH_PORT" ]]; then
+        die "Specify the tested --ssh-port explicitly when using --finalize-ssh-port."
+    fi
     detect_os
     require_root
 
@@ -2292,7 +2632,9 @@ main() {
     fi
 
     if [[ "$VPS_INIT_YES" -ne 1 ]]; then
+        local previous_port="$OPT_SSH_PORT"
         run_interactive_ui
+        if [[ "$OPT_SSH_PORT" != "$previous_port" ]]; then SSH_PORT_EXPLICIT=1; fi
     fi
 
     validate_all_options

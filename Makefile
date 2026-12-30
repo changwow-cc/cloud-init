@@ -3,7 +3,7 @@
 build:
 	@bash scripts/build.sh
 
-check: build
+check:
 	@bash tests/check.sh
 
 clean:

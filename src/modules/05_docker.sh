@@ -54,57 +54,70 @@ _docker_install_engine() {
     log_ok "Docker Engine and Compose v2 installed."
 }
 
+DOCKER_DAEMON_FILE=/etc/docker/daemon.json
+DOCKER_WAS_ACTIVE=0
+DOCKER_LOG_RESULT=""
+
+_docker_recover() {
+    if [[ "$DOCKER_WAS_ACTIVE" == 1 ]]; then
+        systemctl restart docker && systemctl is-active --quiet docker
+    fi
+}
+
 _docker_configure_daemon() {
-    local max_size="${OPT_DOCKER_LOG_MAX_SIZE:-20m}"
-    local max_file="${OPT_DOCKER_LOG_MAX_FILE:-3}"
-    local daemon_file="/etc/docker/daemon.json"
-
+    local max_size="$OPT_DOCKER_LOG_MAX_SIZE" max_file="$OPT_DOCKER_LOG_MAX_FILE"
+    local daemon_file="$DOCKER_DAEMON_FILE" base_json='{}' driver merged_json tmp
     apt_install jq
-
+    DOCKER_LOG_RESULT="logs ${max_size}x${max_file} for new containers"
     if is_dry_run; then
-        log_info "[dry-run] Merge log-driver=json-file (max-size=${max_size}, max-file=${max_file}) into ${daemon_file}"
+        log_info "[dry-run] Configure json-file log rotation if compatible ($max_size x $max_file)"
         return 0
     fi
 
-    mkdir -p /etc/docker
-    local base_json="{}"
     if [[ -s "$daemon_file" ]]; then
-        if jq empty "$daemon_file" >/dev/null 2>&1; then
-            base_json="$(cat "$daemon_file")"
-        else
-            log_warn "Existing ${daemon_file} is not valid JSON; backing up and replacing."
-            backup_file "$daemon_file"
-            base_json="{}"
-        fi
+        base_json="$(jq -e -s 'if length == 1 and (.[0] | type == "object") then .[0] else error("Expected one JSON object") end' "$daemon_file")" \
+            || die "Invalid $daemon_file. Existing file left untouched."
+    fi
+    driver="$(jq -r '.["log-driver"] // "json-file"' <<< "$base_json")"
+    if [[ "$driver" != json-file ]]; then
+        DOCKER_LOG_RESULT="preserved $driver logging"
+        log_warn "Docker uses $driver. Keeping its existing driver and options."
+        return 0
+    fi
+    merged_json="$(jq --arg ms "$max_size" --arg mf "$max_file" '
+        .["log-driver"] = "json-file" |
+        .["log-opts"] = ((.["log-opts"] // {}) + {"max-size": $ms, "max-file": $mf})
+    ' <<< "$base_json")" || die "Invalid Docker logging options. File left untouched."
+    if [[ -f "$daemon_file" ]] && jq -e --argjson wanted "$merged_json" '. == $wanted' "$daemon_file" >/dev/null; then
+        log_info "Docker logging already configured."
+        if has_systemd; then systemctl enable --now docker; fi
+        return 0
     fi
 
-    local merged_json
-    merged_json="$(printf '%s\n' "$base_json" | jq \
-        --arg ms "$max_size" \
-        --arg mf "$max_file" \
-        '. + {"log-driver": "json-file", "log-opts": ((.["log-opts"] // {}) + {"max-size": $ms, "max-file": $mf})}')"
-
-    local changed=0
-    local tmp
-    tmp="$(mktemp)"
+    mkdir -p "$(dirname "$daemon_file")"
+    tmp="$(mktemp "${daemon_file}.tmp.XXXXXXXX")"
+    if [[ -f "$daemon_file" ]]; then
+        cp -p "$daemon_file" "$tmp"
+    fi
     printf '%s\n' "$merged_json" > "$tmp"
-    if [[ ! -f "$daemon_file" ]] || ! cmp -s "$tmp" "$daemon_file"; then
-        backup_file "$daemon_file"
-        mv "$tmp" "$daemon_file"
-        chmod 0644 "$daemon_file"
-        changed=1
-        log_ok "Configured Docker log rotation in ${daemon_file} (${max_size} x ${max_file})."
-    else
-        rm -f "$tmp"
-        log_info "Docker daemon.json already configured."
-    fi
-
-    if has_systemd; then
-        run_cmd systemctl enable docker
-        if [[ "$changed" -eq 1 ]] || ! systemctl is-active --quiet docker 2>/dev/null; then
-            run_cmd systemctl restart docker
+    if command -v dockerd >/dev/null && dockerd --help 2>&1 | grep -F -- '--validate' >/dev/null; then
+        if ! dockerd --validate --config-file "$tmp"; then
+            rm -f "$tmp"
+            die "Docker rejected the candidate config. Existing file left untouched."
         fi
     fi
+
+    DOCKER_WAS_ACTIVE=0
+    if has_systemd && systemctl is-active --quiet docker; then DOCKER_WAS_ACTIVE=1; fi
+    begin_config_change _docker_recover "$daemon_file"
+    mv "$tmp" "$daemon_file"
+    if has_systemd; then
+        systemctl restart docker
+        systemctl is-active --quiet docker || die "Docker did not become active."
+        systemctl enable docker
+    fi
+    commit_config_change
+    log_ok "Configured Docker log rotation for new containers ($max_size x $max_file)."
 }
 
 _docker_grant_user_access() {
@@ -133,7 +146,7 @@ run_module_docker() {
     else
         local ver compose_ver
         ver="$(docker --version 2>/dev/null | awk '{print $3}' | tr -d ',' || echo installed)"
-        compose_ver="$(docker compose version --short 2>/dev/null || echo installed)"
-        add_summary "Docker   : ${ver} | Compose ${compose_ver} | logs ${OPT_DOCKER_LOG_MAX_SIZE}x${OPT_DOCKER_LOG_MAX_FILE}"
+        compose_ver="$(docker compose version --short 2>/dev/null || echo unavailable)"
+        add_summary "Docker   : ${ver} | Compose ${compose_ver} | $DOCKER_LOG_RESULT"
     fi
 }

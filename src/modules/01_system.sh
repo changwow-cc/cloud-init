@@ -131,6 +131,22 @@ _system_calc_auto_swap_mb() {
     printf '%s\n' "$target_mb"
 }
 
+_system_create_swapfile() {
+    local fstype="$1" size_mb="$2" file="$3"
+    # btrfs-progs creates a preallocated NOCOW file and formats it as swap.
+    if [[ "$fstype" == btrfs ]]; then
+        if ! command -v btrfs >/dev/null || ! btrfs filesystem mkswapfile --size "${size_mb}M" "$file"; then
+            log_warn "Btrfs swap requires a supported filesystem and 'btrfs filesystem mkswapfile'."
+            return 1
+        fi
+        return 0
+    fi
+    if ! command -v fallocate >/dev/null || ! fallocate -l "${size_mb}M" "$file" 2>/dev/null; then
+        dd if=/dev/zero of="$file" bs=1M count="$size_mb" status=none || return 1
+    fi
+    chmod 0600 "$file" && mkswap "$file" >/dev/null
+}
+
 _system_setup_swap() {
     local mode="${OPT_SWAP_MODE:-auto}"
     if [[ "$mode" == "off" ]]; then
@@ -148,11 +164,19 @@ _system_setup_swap() {
         return 0
     fi
 
+    if [[ -L /swapfile || ( -e /swapfile && ! -f /swapfile ) ]]; then
+        log_warn "Refusing to touch a non-regular /swapfile."
+        return 0
+    fi
     if [[ -f /swapfile ]]; then
         log_info "/swapfile already exists; activating if needed."
         if ! is_dry_run; then
             chmod 0600 /swapfile
-            swapon /swapfile 2>/dev/null || true
+            if ! swapon /swapfile; then
+                log_warn "Existing /swapfile could not be activated. Preserved it unchanged."
+                add_summary "Swap     : existing file inactive"
+                return 0
+            fi
         fi
         add_summary "Swap     : existing /swapfile"
         return 0
@@ -179,27 +203,14 @@ _system_setup_swap() {
 
     local fstype
     fstype="$(stat -f -c %T / 2>/dev/null || echo unknown)"
-    local created=0
-
-    # On btrfs, fallocate swapfiles need NOCOW; dd is safest across virtualized filesystems
-    if [[ "$fstype" != "btrfs" ]] && command -v fallocate >/dev/null 2>&1; then
-        if fallocate -l "${size_mb}M" /swapfile 2>/dev/null; then
-            created=1
-        fi
-    fi
-
-    if [[ "$created" -eq 0 ]]; then
-        dd if=/dev/zero of=/swapfile bs=1M count="$size_mb" status=none
-    fi
-
-    chmod 0600 /swapfile
-    if ! mkswap /swapfile >/dev/null; then
+    if ! _system_create_swapfile "$fstype" "$size_mb" /swapfile; then
         rm -f /swapfile
-        log_warn "mkswap failed on /swapfile (container/VZ environment may restrict swap); skipping."
+        log_warn "Unable to create a usable swapfile. Skipping swap."
         add_summary "Swap     : unsupported in this environment"
         return 0
     fi
 
+    chmod 0600 /swapfile
     if ! swapon /swapfile 2>/dev/null; then
         rm -f /swapfile
         log_warn "swapon failed (container/VZ kernel may forbid swap); removed /swapfile."

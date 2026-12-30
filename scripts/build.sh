@@ -9,26 +9,22 @@ OUT_DIR="${1:-${ROOT_DIR}/dist}"
 OUT_FILE="${OUT_DIR}/init.sh"
 SHA_FILE="${OUT_DIR}/init.sh.sha256"
 
-# Determine version cleanly without assuming GitHub or even git presence
-compute_version() {
-    if [[ -n "${VPS_INIT_BUILD_VERSION:-}" ]]; then
-        printf '%s\n' "$VPS_INIT_BUILD_VERSION"
-        return 0
-    fi
-    if command -v git >/dev/null 2>&1 && git -C "$ROOT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-        local ver
-        ver="$(git -C "$ROOT_DIR" describe --tags --always 2>/dev/null || true)"
-        if [[ -n "$ver" ]]; then
-            printf '%s\n' "$ver"
-            return 0
-        fi
-    fi
-    printf 'zip-%s\n' "$(date -u +%Y%m%d)"
-}
+# A tracked artifact cannot embed the hash of the commit that contains it.
+VERSION="${VPS_INIT_BUILD_VERSION:-$(cat "$ROOT_DIR/VERSION")}"
+[[ "$VERSION" =~ ^[A-Za-z0-9._+-]+$ ]] || { echo "Invalid version" >&2; exit 1; }
+if command -v sha256sum >/dev/null 2>&1; then
+    SHA_COMMAND=(sha256sum)
+elif command -v shasum >/dev/null 2>&1; then
+    SHA_COMMAND=(shasum -a 256)
+else
+    echo "Need sha256sum or shasum to build the release." >&2
+    exit 1
+fi
 
 BUNDLE_FILES=(
     "src/lib/core.sh"
     "src/lib/validate.sh"
+    "src/lib/ssh.sh"
     "src/lib/ui.sh"
     "src/modules/01_system.sh"
     "src/modules/02_security.sh"
@@ -37,7 +33,6 @@ BUNDLE_FILES=(
     "src/modules/05_docker.sh"
 )
 
-VERSION="$(compute_version)"
 mkdir -p "$OUT_DIR"
 
 TMP_BUNDLE="$(mktemp)"
@@ -83,8 +78,6 @@ bash -n "$TMP_OUT"
 mv "$TMP_OUT" "$OUT_FILE"
 chmod 0755 "$OUT_FILE"
 
-if command -v sha256sum >/dev/null 2>&1; then
-    (cd "$OUT_DIR" && sha256sum "init.sh" > "$SHA_FILE")
-fi
+(cd "$OUT_DIR" && "${SHA_COMMAND[@]}" init.sh) > "$SHA_FILE"
 
 printf 'Built %s (version: %s, %s bytes)\n' "$OUT_FILE" "$VERSION" "$(wc -c < "$OUT_FILE" | xargs)"

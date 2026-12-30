@@ -156,7 +156,7 @@ run_whiptail_wizard() {
 
         while true; do
             val="$(_whiptail --inputbox \
-                "Paste SSH public key (optional, e.g. 'ssh-ed25519 AAAA...').\nLeave empty to use existing authorized_keys.\nAnti-lockout: password login is ONLY disabled if a valid key exists." \
+                "Paste a plain OpenSSH public key (optional).\nLeave empty to keep existing access. Test a new login before disabling passwords or root." \
                 13 "$TUI_WIDTH" "$OPT_SSH_KEYS")" || _tui_cancel_abort
             val="$(printf '%s' "$val" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
             if [[ -z "$val" ]] || validate_ssh_pubkey_line "$val"; then
@@ -166,7 +166,8 @@ run_whiptail_wizard() {
             _tui_msgbox "SSH public key format looks invalid.\nExpected ssh-ed25519 / ssh-rsa / ecdsa-sha2-* / sk-* public key."
         done
 
-        local st_ufw="OFF" st_f2b="OFF" st_nopw="OFF" st_noroot="OFF"
+        local st_ufw="OFF" st_f2b="OFF" st_nopw="OFF" st_noroot="OFF" st_rootkey="OFF"
+        [[ "$OPT_INSTALL_ROOT_KEY" -eq 1 ]] && st_rootkey="ON"
         [[ "$OPT_ENABLE_UFW" -eq 1 ]] && st_ufw="ON"
         [[ "$OPT_ENABLE_FAIL2BAN" -eq 1 ]] && st_f2b="ON"
         [[ "$OPT_DISABLE_PASSWORD_AUTH" -eq 1 ]] && st_nopw="ON"
@@ -174,14 +175,16 @@ run_whiptail_wizard() {
 
         selection="$(_whiptail --checklist \
             "Security hardening options (Space: toggle):" \
-            16 "$TUI_WIDTH" 4 \
+            18 "$TUI_WIDTH" 5 \
             "ufw"         "Enable UFW firewall (auto-allows SSH port ${OPT_SSH_PORT})" "$st_ufw" \
             "fail2ban"    "Install & enable Fail2ban (protects SSH port ${OPT_SSH_PORT})" "$st_f2b" \
-            "no_password" "Disable SSH password login (only if valid key confirmed)" "$st_nopw" \
+            "root_key"    "Also install the supplied public key for root" "$st_rootkey" \
+            "no_password" "Disable passwords (test supplied key first)" "$st_nopw" \
             "no_root_ssh" "Completely disable root SSH login (requires sudo user + key)" "$st_noroot")" \
             || _tui_cancel_abort
 
-        OPT_ENABLE_UFW=0; OPT_ENABLE_FAIL2BAN=0; OPT_DISABLE_PASSWORD_AUTH=0; OPT_DISABLE_ROOT_SSH=0
+        OPT_ENABLE_UFW=0; OPT_ENABLE_FAIL2BAN=0; OPT_DISABLE_PASSWORD_AUTH=0; OPT_DISABLE_ROOT_SSH=0; OPT_INSTALL_ROOT_KEY=0
+        [[ "$selection" == *'"root_key"'* ]] && OPT_INSTALL_ROOT_KEY=1
         [[ "$selection" == *'"ufw"'* ]] && OPT_ENABLE_UFW=1
         [[ "$selection" == *'"fail2ban"'* ]] && OPT_ENABLE_FAIL2BAN=1
         [[ "$selection" == *'"no_password"'* ]] && OPT_DISABLE_PASSWORD_AUTH=1
@@ -215,6 +218,11 @@ run_whiptail_wizard() {
             fi
             _tui_msgbox "Invalid DNS IP list: '${val}'. Enter valid IPv4/IPv6 addresses separated by commas."
         done
+    fi
+
+    if _ui_existing_user_needs_consent; then
+        _whiptail --defaultno --yesno "Account $OPT_CREATE_USER exists. Allow changes including passwordless sudo (security) or Docker access (docker)?" 12 "$TUI_WIDTH" || _tui_cancel_abort
+        OPT_ALLOW_EXISTING_USER=1
     fi
 
     # 5. Final confirmation summary
@@ -251,7 +259,7 @@ _prompt_yn() {
     local reply=""
     printf '%s (%s): ' "$prompt" "$hint" >/dev/tty
     IFS= read -r reply </dev/tty || _tui_cancel_abort
-    reply="${reply,,}"
+    reply="$(printf '%s' "$reply" | tr '[:upper:]' '[:lower:]')"
     [[ -z "$reply" ]] && reply="$default"
     [[ "$reply" == "y" || "$reply" == "yes" ]]
 }
@@ -320,7 +328,10 @@ run_text_wizard() {
             done
         fi
         _prompt_yn "Install & enable Fail2ban?" "$( [[ "$OPT_ENABLE_FAIL2BAN" -eq 1 ]] && echo y || echo n )" && OPT_ENABLE_FAIL2BAN=1 || OPT_ENABLE_FAIL2BAN=0
-        _prompt_yn "Disable SSH password auth (only if valid key confirmed)?" "$( [[ "$OPT_DISABLE_PASSWORD_AUTH" -eq 1 ]] && echo y || echo n )" && OPT_DISABLE_PASSWORD_AUTH=1 || OPT_DISABLE_PASSWORD_AUTH=0
+        if [[ -n "$OPT_SSH_KEYS" ]]; then
+            _prompt_yn "Install the public key for root?" "$( [[ "$OPT_INSTALL_ROOT_KEY" -eq 1 ]] && echo y || echo n )" && OPT_INSTALL_ROOT_KEY=1 || OPT_INSTALL_ROOT_KEY=0
+        fi
+        _prompt_yn "Disable SSH passwords (test the supplied key first)?" "$( [[ "$OPT_DISABLE_PASSWORD_AUTH" -eq 1 ]] && echo y || echo n )" && OPT_DISABLE_PASSWORD_AUTH=1 || OPT_DISABLE_PASSWORD_AUTH=0
         _prompt_yn "Completely disable root SSH login?" "$( [[ "$OPT_DISABLE_ROOT_SSH" -eq 1 ]] && echo y || echo n )" && OPT_DISABLE_ROOT_SSH=1 || OPT_DISABLE_ROOT_SSH=0
     fi
 
@@ -333,8 +344,16 @@ run_text_wizard() {
         done
     fi
 
+    if _ui_existing_user_needs_consent; then
+        _prompt_yn "Modify existing $OPT_CREATE_USER including passwordless sudo (security) or Docker access (docker)?" n || _tui_cancel_abort
+        OPT_ALLOW_EXISTING_USER=1
+    fi
     printf '\n%s\n\n' "$(format_plan_summary)" >/dev/tty
     _prompt_yn "Proceed with initialization?" "y" || _tui_cancel_abort
+}
+
+_ui_existing_user_needs_consent() {
+    [[ -n "$OPT_CREATE_USER" && "$OPT_ALLOW_EXISTING_USER" != 1 ]] && validate_username "$OPT_CREATE_USER" && id "$OPT_CREATE_USER" >/dev/null 2>&1
 }
 
 run_interactive_ui() {
@@ -371,7 +390,8 @@ format_plan_summary() {
         local f2b_desc="off"
         [[ "$OPT_ENABLE_FAIL2BAN" -eq 1 ]] && f2b_desc="ON (SSH:${OPT_SSH_PORT})"
         out+="\n  SSH       : Port=${OPT_SSH_PORT}, User=${OPT_CREATE_USER:-<none>}, Key=$( [[ -n "$OPT_SSH_KEYS" ]] && echo provided || echo existing )"
-        out+="\n  Auth      : DisablePass=$( [[ "$OPT_DISABLE_PASSWORD_AUTH" -eq 1 ]] && echo yes-if-key || echo no ), DisableRoot=$( [[ "$OPT_DISABLE_ROOT_SSH" -eq 1 ]] && echo yes-if-user+key || echo no )"
+        out+="\n  Auth      : DisablePass=$OPT_DISABLE_PASSWORD_AUTH, DisableRoot=$OPT_DISABLE_ROOT_SSH, RootKey=$OPT_INSTALL_ROOT_KEY"
+        out+="\n  Access    : FinalizePort=$OPT_FINALIZE_SSH_PORT, ExistingUser=$OPT_ALLOW_EXISTING_USER"
         out+="\n  Firewall  : UFW=${ufw_desc}, Fail2ban=${f2b_desc}"
     fi
     if [[ "$MOD_NETWORK" -eq 1 ]]; then

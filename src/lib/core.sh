@@ -170,7 +170,13 @@ init_backup_dir() {
     if [[ -n "$VPS_INIT_BACKUP_DIR" ]]; then
         return 0
     fi
-    VPS_INIT_BACKUP_DIR="${VPS_INIT_BACKUP_ROOT:-/var/backups/vps-init}/${VPS_INIT_START_TS}"
+    local root="${VPS_INIT_BACKUP_ROOT:-/var/backups/vps-init}"
+    if is_dry_run; then
+        VPS_INIT_BACKUP_DIR="$root/$VPS_INIT_START_TS"
+    else
+        (umask 077 && mkdir -p "$root")
+        VPS_INIT_BACKUP_DIR="$(mktemp -d "$root/$VPS_INIT_START_TS.XXXXXXXX")"
+    fi
 }
 
 backup_file() {
@@ -195,6 +201,57 @@ backup_file() {
     log_info "Backed up ${src} -> ${dest}"
 }
 
+# A failed service reconfiguration must also undo newly created files. Keep
+# the on-disk backups for inspection even after a successful rollback.
+CHANGE_FILES=()
+CHANGE_RECOVER=""
+
+begin_config_change() {
+    local recover="$1" file
+    shift
+    [[ -z "$CHANGE_RECOVER" ]] || die "Nested configuration changes are unsupported."
+    init_backup_dir
+    CHANGE_FILES=()
+    for file in "$@"; do
+        [[ "$file" == /* && ! -L "$file" && ( ! -e "$file" || -f "$file" ) ]] \
+            || die "Refusing to replace non-regular file: $file"
+        backup_file "$file"
+        CHANGE_FILES+=("$file")
+    done
+    CHANGE_RECOVER="$recover"
+    trap 'rollback_config_change "$?"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
+}
+
+commit_config_change() {
+    trap - EXIT INT TERM HUP
+    CHANGE_RECOVER=""
+    CHANGE_FILES=()
+}
+
+rollback_config_change() {
+    local status="$1" file saved failed=0
+    trap - EXIT INT TERM HUP
+    set +e
+    log_error "Configuration failed. Restoring files from $VPS_INIT_BACKUP_DIR"
+    for file in "${CHANGE_FILES[@]}"; do
+        saved="${VPS_INIT_BACKUP_DIR}${file}"
+        if [[ -f "$saved" ]]; then
+            cp -a "$saved" "$file" || failed=1
+        else
+            rm -f -- "$file" || failed=1
+        fi
+    done
+    "$CHANGE_RECOVER" || failed=1
+    if (( failed )); then
+        log_error "Rollback incomplete! Keep this session open and check the service and backups."
+    fi
+    (( status != 0 )) || status=1
+    exit "$status"
+}
+
 # --- Idempotent file write helpers ---
 # Write full file atomically with backup if changed
 write_managed_file() {
@@ -208,7 +265,8 @@ write_managed_file() {
     fi
 
     local tmp
-    tmp="$(mktemp)"
+    mkdir -p "$(dirname "$target")"
+    tmp="$(mktemp "${target}.tmp.XXXXXXXX")"
     printf '%s\n' "$content" > "$tmp"
 
     if [[ -f "$target" ]] && cmp -s "$tmp" "$target"; then
@@ -220,12 +278,10 @@ write_managed_file() {
 
     if [[ -e "$target" ]]; then
         backup_file "$target"
-    else
-        mkdir -p "$(dirname "$target")"
     fi
 
+    chmod "$mode" "$tmp"
     mv "$tmp" "$target"
-    chmod "$mode" "$target"
     log_ok "Updated ${target}"
 }
 
@@ -239,9 +295,12 @@ ensure_managed_block() {
     local block_id="$2"
     local content="$3"
     local owner="${4:-}"
+    local prefix="${5:-#}"
 
-    local start_marker="# >>> vps-init: ${block_id} >>>"
-    local end_marker="# <<< vps-init: ${block_id} <<<"
+    local start_marker="$prefix >>> vps-init: ${block_id} >>>"
+    local end_marker="$prefix <<< vps-init: ${block_id} <<<"
+    local old_start="# >>> vps-init: ${block_id} >>>"
+    local old_end="# <<< vps-init: ${block_id} <<<"
 
     if is_dry_run; then
         log_info "[dry-run] Ensure managed block '${block_id}' in ${target}"
@@ -262,6 +321,11 @@ ensure_managed_block() {
         printf '%s\n' "$end_marker"
     } > "$tmp_block"
 
+    # Migrate old Vim blocks that used invalid shell-style comments.
+    if grep -Fqx "$old_start" "$target" && grep -Fqx "$old_end" "$target"; then
+        start_marker="$old_start"
+        end_marker="$old_end"
+    fi
     if grep -Fqx "$start_marker" "$target" && grep -Fqx "$end_marker" "$target"; then
         awk -v start="$start_marker" -v end="$end_marker" -v block_file="$tmp_block" '
             $0 == start {
@@ -306,7 +370,7 @@ detect_current_ssh_port() {
     if [[ -f /etc/ssh/sshd_config ]]; then
         # Check sshd -T if available and running as root
         if command -v sshd >/dev/null 2>&1 && [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
-            port="$(sshd -T 2>/dev/null | awk '$1 == "port" { print $2; exit }')"
+            port="$(sshd -T 2>/dev/null | awk '$1 == "port" && !found++ { print $2 }' || true)"
         fi
         if [[ -z "$port" ]]; then
             port="$(awk 'tolower($1) == "port" && $2 ~ /^[0-9]+$/ { print $2; exit }' /etc/ssh/sshd_config 2>/dev/null || true)"
@@ -319,10 +383,10 @@ detect_current_ssh_port() {
 detect_server_ip() {
     local ip=""
     if command -v ip >/dev/null 2>&1; then
-        ip="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i=="src") {print $(i+1); exit}}')"
+        ip="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i=="src") {print $(i+1); exit}}' || true)"
     fi
     if [[ -z "$ip" ]]; then
-        ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
+        ip="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
     fi
     printf '%s\n' "${ip:-<YOUR_VPS_IP>}"
 }
