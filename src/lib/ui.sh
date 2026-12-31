@@ -61,7 +61,7 @@ run_whiptail_wizard() {
         "Select initialization modules (Space: toggle, Enter: confirm, Esc: cancel):\nSystem: ${OS_PRETTY_NAME}" \
         "$TUI_HEIGHT" "$TUI_WIDTH" 6 \
         "system"   "System base (APT upgrade, UTC timezone, hostname, Swap)" "$st_sys" \
-        "security" "Security (SSH port/keys, sudo user, UFW 80/443, Fail2ban)" "$st_sec" \
+        "security" "Security (SSH port/keys, sudo user, UFW, Fail2ban)" "$st_sec" \
         "network"  "Network tuning (BBR + fq, sysctl TCP, optional DNS)" "$st_net" \
         "tools"    "Common CLI tools & lightweight Bash / vim / tmux" "$st_tools" \
         "docker"   "Docker Engine + Compose v2 + log rotation" "$st_docker")" \
@@ -128,11 +128,11 @@ run_whiptail_wizard() {
         OPT_SWAP_MODE="$val"
     fi
 
-    # 3. Security options (including SSH port inputbox + UFW 80,443 + Fail2ban)
+    # 3. Security options (SSH, UFW and Fail2ban)
     if [[ "$MOD_SECURITY" -eq 1 ]]; then
         while true; do
             val="$(_whiptail --inputbox \
-                "SSH Port (1-65535).\nUFW firewall and Fail2ban will automatically allow and protect this port:" \
+                "SSH Port (1-65535).\nCurrent SSH listeners stay active during migration." \
                 12 "$TUI_WIDTH" "$OPT_SSH_PORT")" || _tui_cancel_abort
             val="$(printf '%s' "$val" | xargs)"
             if validate_port "$val"; then
@@ -143,61 +143,60 @@ run_whiptail_wizard() {
         done
 
         while true; do
-            val="$(_whiptail --inputbox \
-                "Create a non-root sudo user (optional, leave empty to skip, e.g. ops):" \
-                11 "$TUI_WIDTH" "$OPT_CREATE_USER")" || _tui_cancel_abort
-            val="$(printf '%s' "$val" | xargs)"
-            if [[ -z "$val" ]] || validate_username "$val"; then
-                OPT_CREATE_USER="$val"
-                break
-            fi
-            _tui_msgbox "Invalid username: '${val}'. Use lowercase letters/digits/_/- (not 'root')."
-        done
-
-        while true; do
-            val="$(_whiptail --inputbox \
-                "Paste a plain OpenSSH public key (optional).\nLeave empty to keep existing access. Test a new login before disabling passwords or root." \
-                13 "$TUI_WIDTH" "$OPT_SSH_KEYS")" || _tui_cancel_abort
-            val="$(printf '%s' "$val" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
-            if [[ -z "$val" ]] || validate_ssh_pubkey_line "$val"; then
-                OPT_SSH_KEYS="$val"
-                break
-            fi
-            _tui_msgbox "SSH public key format looks invalid.\nExpected ssh-ed25519 / ssh-rsa / ecdsa-sha2-* / sk-* public key."
-        done
-
-        local st_ufw="OFF" st_f2b="OFF" st_nopw="OFF" st_noroot="OFF" st_rootkey="OFF"
-        [[ "$OPT_INSTALL_ROOT_KEY" -eq 1 ]] && st_rootkey="ON"
-        [[ "$OPT_ENABLE_UFW" -eq 1 ]] && st_ufw="ON"
-        [[ "$OPT_ENABLE_FAIL2BAN" -eq 1 ]] && st_f2b="ON"
-        [[ "$OPT_DISABLE_PASSWORD_AUTH" -eq 1 ]] && st_nopw="ON"
-        [[ "$OPT_DISABLE_ROOT_SSH" -eq 1 ]] && st_noroot="ON"
-
-        selection="$(_whiptail --checklist \
-            "Security hardening options (Space: toggle):" \
-            18 "$TUI_WIDTH" 5 \
-            "ufw"         "Enable UFW firewall (auto-allows SSH port ${OPT_SSH_PORT})" "$st_ufw" \
-            "fail2ban"    "Install & enable Fail2ban (protects SSH port ${OPT_SSH_PORT})" "$st_f2b" \
-            "root_key"    "Also install the supplied public key for root" "$st_rootkey" \
-            "no_password" "Disable passwords (test supplied key first)" "$st_nopw" \
-            "no_root_ssh" "Completely disable root SSH login (requires sudo user + key)" "$st_noroot")" \
-            || _tui_cancel_abort
-
-        OPT_ENABLE_UFW=0; OPT_ENABLE_FAIL2BAN=0; OPT_DISABLE_PASSWORD_AUTH=0; OPT_DISABLE_ROOT_SSH=0; OPT_INSTALL_ROOT_KEY=0
-        [[ "$selection" == *'"root_key"'* ]] && OPT_INSTALL_ROOT_KEY=1
-        [[ "$selection" == *'"ufw"'* ]] && OPT_ENABLE_UFW=1
-        [[ "$selection" == *'"fail2ban"'* ]] && OPT_ENABLE_FAIL2BAN=1
-        [[ "$selection" == *'"no_password"'* ]] && OPT_DISABLE_PASSWORD_AUTH=1
-        [[ "$selection" == *'"no_root_ssh"'* ]] && OPT_DISABLE_ROOT_SSH=1
-
-        if [[ "$OPT_ENABLE_UFW" -eq 1 ]]; then
             while true; do
                 val="$(_whiptail --inputbox \
-                    "Additional UFW ports to allow (comma-separated, e.g. 80,443).\nNote: SSH port ${OPT_SSH_PORT}/tcp is ALWAYS allowed automatically." \
+                    "Create a non-root sudo user (optional, leave empty to skip, e.g. ops):" \
+                    11 "$TUI_WIDTH" "$OPT_CREATE_USER")" || _tui_cancel_abort
+                val="$(printf '%s' "$val" | xargs)"
+                if [[ -z "$val" ]] || validate_username "$val"; then
+                    OPT_CREATE_USER="$val"
+                    break
+                fi
+                _tui_msgbox "Invalid username: '${val}'. Use lowercase letters/digits/_/- (not 'root')."
+            done
+
+            OPT_SSH_KEYS="$(_whiptail --inputbox \
+                "Paste a plain OpenSSH public key (optional).\nFor root only, also select root_key on the next screen." \
+                13 "$TUI_WIDTH" "$OPT_SSH_KEYS")" || _tui_cancel_abort
+
+            local st_ufw="OFF" st_f2b="OFF" st_nopw="OFF" st_noroot="OFF" st_rootkey="OFF"
+            [[ "$OPT_INSTALL_ROOT_KEY" -eq 1 ]] && st_rootkey="ON"
+            [[ "$OPT_ENABLE_UFW" -eq 1 ]] && st_ufw="ON"
+            [[ "$OPT_ENABLE_FAIL2BAN" -eq 1 ]] && st_f2b="ON"
+            [[ "$OPT_DISABLE_PASSWORD_AUTH" -eq 1 ]] && st_nopw="ON"
+            [[ "$OPT_DISABLE_ROOT_SSH" -eq 1 ]] && st_noroot="ON"
+
+            selection="$(_whiptail --checklist \
+                "Security hardening options (Space: toggle):" \
+                18 "$TUI_WIDTH" 5 \
+                "ufw"         "Enable UFW firewall (auto-allows SSH port ${OPT_SSH_PORT})" "$st_ufw" \
+                "fail2ban"    "Install & enable Fail2ban (protects SSH port ${OPT_SSH_PORT})" "$st_f2b" \
+                "root_key"    "Also install the supplied public key for root" "$st_rootkey" \
+                "no_password" "Disable passwords (test supplied key first)" "$st_nopw" \
+                "no_root_ssh" "Completely disable root SSH login (requires sudo user + key)" "$st_noroot")" \
+                || _tui_cancel_abort
+
+            OPT_ENABLE_UFW=0; OPT_ENABLE_FAIL2BAN=0; OPT_DISABLE_PASSWORD_AUTH=0; OPT_DISABLE_ROOT_SSH=0; OPT_INSTALL_ROOT_KEY=0
+            [[ "$selection" == *'"root_key"'* ]] && OPT_INSTALL_ROOT_KEY=1
+            [[ "$selection" == *'"ufw"'* ]] && OPT_ENABLE_UFW=1
+            [[ "$selection" == *'"fail2ban"'* ]] && OPT_ENABLE_FAIL2BAN=1
+            [[ "$selection" == *'"no_password"'* ]] && OPT_DISABLE_PASSWORD_AUTH=1
+            [[ "$selection" == *'"no_root_ssh"'* ]] && OPT_DISABLE_ROOT_SSH=1
+
+            if validate_ssh_options; then break; fi
+            _tui_msgbox "$SSH_OPTION_ERROR"
+        done
+        if ! is_dry_run; then _ssh_check_session; fi
+
+        if [[ "$OPT_ENABLE_UFW" -eq 1 ]]; then
+            _sec_ufw_defaults "$(_sec_ufw_state)"
+            while true; do
+                val="$(_whiptail --inputbox \
+                    "Additional ports open to all sources (e.g. 80,443).\nLeave empty to add no extra rules." \
                     12 "$TUI_WIDTH" "$OPT_UFW_PORTS")" || _tui_cancel_abort
                 val="$(printf '%s' "$val" | xargs)"
                 if validate_ufw_ports_list "$val"; then
-                    OPT_UFW_PORTS="$val"
+                    _ui_set_ufw_ports "$val"
                     break
                 fi
                 _tui_msgbox "Invalid port list: '${val}'. Use comma-separated ports like 80,443,8080/tcp."
@@ -269,7 +268,7 @@ run_text_wizard() {
     printf '\n=== %s (%s) ===\n' "$TUI_TITLE" "$OS_PRETTY_NAME" >/dev/tty
 
     _prompt_yn "Run [1] System base (APT, UTC timezone, hostname, Swap)?" "$( [[ "$MOD_SYSTEM" -eq 1 ]] && echo y || echo n )" && MOD_SYSTEM=1 || MOD_SYSTEM=0
-    _prompt_yn "Run [2] Security (SSH port/keys, sudo user, UFW 80/443, Fail2ban)?" "$( [[ "$MOD_SECURITY" -eq 1 ]] && echo y || echo n )" && MOD_SECURITY=1 || MOD_SECURITY=0
+    _prompt_yn "Run [2] Security (SSH port/keys, sudo user, UFW, Fail2ban)?" "$( [[ "$MOD_SECURITY" -eq 1 ]] && echo y || echo n )" && MOD_SECURITY=1 || MOD_SECURITY=0
     _prompt_yn "Run [3] Network tuning (BBR + fq, sysctl TCP, optional DNS)?" "$( [[ "$MOD_NETWORK" -eq 1 ]] && echo y || echo n )" && MOD_NETWORK=1 || MOD_NETWORK=0
     _prompt_yn "Run [4] Common tools & lightweight Bash/vim/tmux?" "$( [[ "$MOD_TOOLS" -eq 1 ]] && echo y || echo n )" && MOD_TOOLS=1 || MOD_TOOLS=0
     _prompt_yn "Run [5] Docker Engine + Compose v2?" "$( [[ "$MOD_DOCKER" -eq 1 ]] && echo y || echo n )" && MOD_DOCKER=1 || MOD_DOCKER=0
@@ -300,39 +299,41 @@ run_text_wizard() {
             validate_port "$port" && { OPT_SSH_PORT="$port"; break; }
             printf 'Invalid port: %s\n' "$port" >/dev/tty
         done
-        local usr
         while true; do
-            usr="$(_prompt_line "Create non-root sudo user (empty = skip)" "$OPT_CREATE_USER")"
-            if [[ -z "$usr" ]] || validate_username "$usr"; then
-                OPT_CREATE_USER="$usr"
-                break
+            local usr
+            while true; do
+                usr="$(_prompt_line "Create non-root sudo user (empty = skip)" "$OPT_CREATE_USER")"
+                if [[ -z "$usr" ]] || validate_username "$usr"; then
+                    OPT_CREATE_USER="$usr"
+                    break
+                fi
+                printf 'Invalid username: %s\n' "$usr" >/dev/tty
+            done
+            OPT_SSH_KEYS="$(_prompt_line "SSH public key (type - to skip)" "$OPT_SSH_KEYS")"
+            [[ "$OPT_SSH_KEYS" == - ]] && OPT_SSH_KEYS=""
+            if [[ -n "$OPT_SSH_KEYS" ]]; then
+                _prompt_yn "Install the public key for root?" "$( [[ "$OPT_INSTALL_ROOT_KEY" -eq 1 ]] && echo y || echo n )" && OPT_INSTALL_ROOT_KEY=1 || OPT_INSTALL_ROOT_KEY=0
+            else
+                OPT_INSTALL_ROOT_KEY=0
             fi
-            printf 'Invalid username: %s\n' "$usr" >/dev/tty
+            _prompt_yn "Disable SSH passwords (test the supplied key first)?" "$( [[ "$OPT_DISABLE_PASSWORD_AUTH" -eq 1 ]] && echo y || echo n )" && OPT_DISABLE_PASSWORD_AUTH=1 || OPT_DISABLE_PASSWORD_AUTH=0
+            _prompt_yn "Completely disable root SSH login?" "$( [[ "$OPT_DISABLE_ROOT_SSH" -eq 1 ]] && echo y || echo n )" && OPT_DISABLE_ROOT_SSH=1 || OPT_DISABLE_ROOT_SSH=0
+            if validate_ssh_options; then break; fi
+            printf '%s\n' "$SSH_OPTION_ERROR" >/dev/tty
         done
-        local key
-        while true; do
-            key="$(_prompt_line "SSH public key (empty = keep existing)" "$OPT_SSH_KEYS")"
-            if [[ -z "$key" ]] || validate_ssh_pubkey_line "$key"; then
-                OPT_SSH_KEYS="$key"
-                break
-            fi
-            printf 'Invalid SSH public key format.\n' >/dev/tty
-        done
+        if ! is_dry_run; then _ssh_check_session; fi
         _prompt_yn "Enable UFW firewall?" "$( [[ "$OPT_ENABLE_UFW" -eq 1 ]] && echo y || echo n )" && OPT_ENABLE_UFW=1 || OPT_ENABLE_UFW=0
         if [[ "$OPT_ENABLE_UFW" -eq 1 ]]; then
+            _sec_ufw_defaults "$(_sec_ufw_state)"
             local ports
             while true; do
-                ports="$(_prompt_line "Additional UFW ports (SSH ${OPT_SSH_PORT}/tcp auto-allowed)" "$OPT_UFW_PORTS")"
-                validate_ufw_ports_list "$ports" && { OPT_UFW_PORTS="$ports"; break; }
+                ports="$(_prompt_line "Extra UFW ports open to all (type - for none)" "$OPT_UFW_PORTS")"
+                [[ "$ports" == - ]] && ports=""
+                validate_ufw_ports_list "$ports" && { _ui_set_ufw_ports "$ports"; break; }
                 printf 'Invalid port list.\n' >/dev/tty
             done
         fi
         _prompt_yn "Install & enable Fail2ban?" "$( [[ "$OPT_ENABLE_FAIL2BAN" -eq 1 ]] && echo y || echo n )" && OPT_ENABLE_FAIL2BAN=1 || OPT_ENABLE_FAIL2BAN=0
-        if [[ -n "$OPT_SSH_KEYS" ]]; then
-            _prompt_yn "Install the public key for root?" "$( [[ "$OPT_INSTALL_ROOT_KEY" -eq 1 ]] && echo y || echo n )" && OPT_INSTALL_ROOT_KEY=1 || OPT_INSTALL_ROOT_KEY=0
-        fi
-        _prompt_yn "Disable SSH passwords (test the supplied key first)?" "$( [[ "$OPT_DISABLE_PASSWORD_AUTH" -eq 1 ]] && echo y || echo n )" && OPT_DISABLE_PASSWORD_AUTH=1 || OPT_DISABLE_PASSWORD_AUTH=0
-        _prompt_yn "Completely disable root SSH login?" "$( [[ "$OPT_DISABLE_ROOT_SSH" -eq 1 ]] && echo y || echo n )" && OPT_DISABLE_ROOT_SSH=1 || OPT_DISABLE_ROOT_SSH=0
     fi
 
     if [[ "$MOD_NETWORK" -eq 1 ]]; then
@@ -350,6 +351,13 @@ run_text_wizard() {
     fi
     printf '\n%s\n\n' "$(format_plan_summary)" >/dev/tty
     _prompt_yn "Proceed with initialization?" "y" || _tui_cancel_abort
+}
+
+_ui_set_ufw_ports() {
+    # Accepting a suggested default must not count as an explicit request
+    # to open web ports if UFW becomes active before the actual change.
+    if [[ -z "$1" || "$1" != "$OPT_UFW_PORTS" ]]; then UFW_PORTS_EXPLICIT=1; fi
+    OPT_UFW_PORTS="$1"
 }
 
 _ui_existing_user_needs_consent() {

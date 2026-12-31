@@ -204,8 +204,43 @@ assert_fail "reject empty --ssh-key from a missing file" dry --user ops --ssh-ke
 assert_fail "cannot finalize before adding port" dry --ssh-port 2222 --finalize-ssh-port >/dev/null
 assert_fail "reject invalid Docker option" dry --docker-log-files 0 >/dev/null
 
+echo "=== RC2 session, account, wizard and firewall checks ==="
+assert_ok "ordinary setup still works from a console" fixture session ""
+assert_fail "no last-port removal without SSH_CONNECTION" fixture session "" --finalize-ssh-port 2>>"$TMP_DIST/expected-errors.log"
+assert_fail "no password change without SSH_CONNECTION" fixture session "" --disable-password-auth 2>>"$TMP_DIST/expected-errors.log"
+assert_fail "no root change without SSH_CONNECTION" fixture session "" --disable-root-ssh 2>>"$TMP_DIST/expected-errors.log"
+assert_fail "old session cannot retire its own port" fixture session "192.0.2.5 12345 192.0.2.6 22" --finalize-ssh-port 2>>"$TMP_DIST/expected-errors.log"
+assert_fail "reject malformed addresses" fixture session "bad 12345 192.0.2.6 2222" --disable-password-auth 2>>"$TMP_DIST/expected-errors.log"
+assert_fail "reject surplus fields" fixture session "192.0.2.5 12345 192.0.2.6 2222 2222" --finalize-ssh-port 2>>"$TMP_DIST/expected-errors.log"
+assert_ok "allow confirmed IPv4 session" fixture session "192.0.2.5 12345 192.0.2.6 2222" --finalize-ssh-port
+assert_ok "allow confirmed IPv6 session" fixture session "2001:db8::5 12345 2001:db8::6 2222" --disable-root-ssh
+assert_fail "UsePAM no blocks lockout with locked account" fixture account no L 1 2>>"$TMP_DIST/expected-errors.log"
+assert_fail "UsePAM no blocks lockout with unknown status" fixture account no "" 1 2>>"$TMP_DIST/expected-errors.log"
+assert_ok "UsePAM no with usable account" fixture account no P 1
+assert_ok "UsePAM yes permits a locked password with key" fixture account yes L 1
+assert_ok "staging without disabling access is allowed" fixture account no L 0
+assert_fail "missing ssh-keygen fails explicitly" fixture missing-keygen 2>"$TMP_DIST/missing-keygen.log"
+assert_ok "actionable error before confirmation" grep -Fq 'openssh-client' "$TMP_DIST/missing-keygen.log"
+assert_fail "reject conflicting root settings" dry --user ops --ssh-key "$SAMPLE_KEY" --install-root-key --disable-root-ssh >/dev/null
+assert_ok "wizard corrects an invalid key destination and accepts port 22" fixture wizard
+assert_eq "$(cat "$TMP_DIST/wizard/default")" 2200 "socket port is the wizard default"
+assert_ok "wizard flags missing key destination" grep -Fq -- '--install-root-key' "$TMP_DIST/wizard/error"
+assert_ok "confirmed port matches plan" grep -Fq 'Port=22,' "$TMP_DIST/wizard/plan"
+assert_eq "$(cat "$TMP_DIST/wizard/extra")" "" "no web port suggestions with active UFW"
+fixture ufw active > "$TMP_DIST/ufw-active"
+fixture ufw active --finalize-ssh-port > "$TMP_DIST/ufw-final"
+fixture ufw inactive --finalize-ssh-port > "$TMP_DIST/ufw-final-inactive"
+fixture ufw active --ufw-ports 8443 > "$TMP_DIST/ufw-explicit"
+fixture ufw-env "" inactive > "$TMP_DIST/ufw-empty"
+fixture ufw-env 8080 active > "$TMP_DIST/ufw-env-ports"
+assert_fail "active UFW preserves source rules" grep -Fq 'ufw allow ' "$TMP_DIST/ufw-active"
+assert_fail "finalizing never adds implicit web rules" grep -Eq 'ufw allow (80|443)/tcp' "$TMP_DIST/ufw-final" "$TMP_DIST/ufw-final-inactive"
+assert_ok "explicit CLI ports still open" grep -Fq 'ufw allow 8443/tcp' "$TMP_DIST/ufw-explicit"
+assert_fail "explicit empty environment means SSH only" grep -Eq 'ufw allow (80|443)/tcp' "$TMP_DIST/ufw-empty"
+assert_ok "explicit environment ports still open" grep -Fq 'ufw allow 8080/tcp' "$TMP_DIST/ufw-env-ports"
+
 echo "=== 6. Key installation and user configuration ==="
-fixture keys
+assert_ok "CRLF keys survive installation and recheck" fixture keys
 assert_eq "$(sed -n 2p "$TMP_DIST/keys/ops/.ssh/authorized_keys")" "$SAMPLE_KEY" "separate key from unterminated comment"
 assert_eq "$(grep -c '^ssh-' "$TMP_DIST/keys/ops/.ssh/authorized_keys")" 1 "ignore key comment changes"
 assert_fail "does not write root file" test -e "$TMP_DIST/keys/root/.ssh/authorized_keys"
@@ -277,6 +312,9 @@ if [[ -x "$TEST_SSHD" ]] && ssh-keygen -t ed25519 -q -N '' -f "$TEST_HOST_KEY" &
     assert_ok "repeat hardening" fixture ssh-real-harden
     assert_ok "main config unchanged on repeat" cmp -s "$dir/sshd_config" "$dir/main-first"
     assert_ok "drop-in unchanged on repeat" cmp -s "$dir/00-vps-init.conf" "$dir/dropin-first"
+    printf '\nMatch Address 192.0.2.0/24\n    PubkeyAuthentication no\n' >> "$dir/sshd_config"
+    assert_fail "check real remote Match Address instead of loopback" fixture ssh-real-harden 2>"$dir/match-error"
+    assert_ok "remote policy prevented hardening" grep -Fq 'Public key login is disabled for ops' "$dir/match-error"
 else
     echo '[SKIP] local sshd unavailable or unable to test an isolated host key'
 fi

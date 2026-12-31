@@ -74,6 +74,38 @@ validate_ssh_pubkey_line() {
     ssh-keygen -l -f - <<< "${BASH_REMATCH[1]} ${BASH_REMATCH[3]}" >/dev/null 2>&1
 }
 
+# Both wizards and the CLI validate the same selections. Only normalized
+# plain keys reach installation and the later authorized_keys check.
+validate_ssh_options() {
+    local keys line
+    SSH_OPTION_ERROR=""
+    if [[ -n "$OPT_SSH_KEYS" ]]; then
+        command -v ssh-keygen >/dev/null 2>&1 || die "Public key verification needs ssh-keygen. Install openssh-client and retry."
+        keys="$(printf '%s\n' "$OPT_SSH_KEYS" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e '/^#/d' -e '/^$/d')"
+        if [[ -z "$keys" ]]; then
+            SSH_OPTION_ERROR="No public key found in --ssh-key."
+            return 1
+        fi
+        while IFS= read -r line; do
+            if ! validate_ssh_pubkey_line "$line"; then
+                SSH_OPTION_ERROR="Invalid SSH public key. Supply a plain OpenSSH public key."
+                return 1
+            fi
+        done <<< "$keys"
+        OPT_SSH_KEYS="$keys"
+    fi
+    if [[ "$OPT_DISABLE_ROOT_SSH" == 1 && "$OPT_INSTALL_ROOT_KEY" == 1 ]]; then
+        SSH_OPTION_ERROR="Cannot install a root key and disable root SSH together."
+    elif [[ "$OPT_DISABLE_ROOT_SSH" == 1 && -z "$OPT_CREATE_USER" ]]; then
+        SSH_OPTION_ERROR="Disabling root SSH requires a non-root sudo user (--user)."
+    elif [[ -z "$OPT_SSH_KEYS" && ( "$OPT_DISABLE_ROOT_SSH" == 1 || "$OPT_DISABLE_PASSWORD_AUTH" == 1 || "$OPT_INSTALL_ROOT_KEY" == 1 ) ]]; then
+        SSH_OPTION_ERROR="Changing SSH authentication or installing a root key requires an explicit --ssh-key."
+    elif [[ -n "$OPT_SSH_KEYS" && -z "$OPT_CREATE_USER" && "$OPT_INSTALL_ROOT_KEY" != 1 ]]; then
+        SSH_OPTION_ERROR="Choose a non-root user (--user) or explicitly install the key for root (--install-root-key)."
+    fi
+    [[ -z "$SSH_OPTION_ERROR" ]]
+}
+
 # Normalize swap spec: auto | off | <MB> | <N>M | <N>G  -> prints auto | off | <MB>
 normalize_swap_spec() {
     local raw

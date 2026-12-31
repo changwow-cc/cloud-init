@@ -5,7 +5,7 @@
 set -Eeuo pipefail
 
 # Injected by scripts/build.sh when bundled
-VPS_INIT_VERSION="${VPS_INIT_VERSION:-0.1.0-rc.1}"
+VPS_INIT_VERSION="${VPS_INIT_VERSION:-0.1.0-rc.2}"
 
 # Resolve directory when running directly from src/main.sh (not used in bundled dist/init.sh)
 _resolve_script_dir() {
@@ -387,7 +387,14 @@ ensure_managed_block() {
 
 # Detect current active SSH port (for display & default value)
 detect_current_ssh_port() {
-    local port=""
+    local port="" ports
+    if has_systemd && systemctl is-active --quiet ssh.socket 2>/dev/null; then
+        ports="$(_ssh_socket_ports)" || die "Cannot read the active ssh.socket listeners."
+        port="${ports%% *}"
+        validate_port "$port" || die "Cannot determine the port of the active ssh.socket."
+        printf '%s\n' "$port"
+        return 0
+    fi
     if [[ -f /etc/ssh/sshd_config ]]; then
         # Check sshd -T if available and running as root
         if command -v sshd >/dev/null 2>&1 && [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
@@ -488,6 +495,38 @@ validate_ssh_pubkey_line() {
     [[ "$line" != *$'\n'* && "$line" != *$'\r'* ]] || return 1
     [[ "$line" =~ ^[[:space:]]*(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)[[:space:]]+([A-Za-z0-9+/]+={0,2})([[:space:]].*)?$ ]] || return 1
     ssh-keygen -l -f - <<< "${BASH_REMATCH[1]} ${BASH_REMATCH[3]}" >/dev/null 2>&1
+}
+
+# Both wizards and the CLI validate the same selections. Only normalized
+# plain keys reach installation and the later authorized_keys check.
+validate_ssh_options() {
+    local keys line
+    SSH_OPTION_ERROR=""
+    if [[ -n "$OPT_SSH_KEYS" ]]; then
+        command -v ssh-keygen >/dev/null 2>&1 || die "Public key verification needs ssh-keygen. Install openssh-client and retry."
+        keys="$(printf '%s\n' "$OPT_SSH_KEYS" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e '/^#/d' -e '/^$/d')"
+        if [[ -z "$keys" ]]; then
+            SSH_OPTION_ERROR="No public key found in --ssh-key."
+            return 1
+        fi
+        while IFS= read -r line; do
+            if ! validate_ssh_pubkey_line "$line"; then
+                SSH_OPTION_ERROR="Invalid SSH public key. Supply a plain OpenSSH public key."
+                return 1
+            fi
+        done <<< "$keys"
+        OPT_SSH_KEYS="$keys"
+    fi
+    if [[ "$OPT_DISABLE_ROOT_SSH" == 1 && "$OPT_INSTALL_ROOT_KEY" == 1 ]]; then
+        SSH_OPTION_ERROR="Cannot install a root key and disable root SSH together."
+    elif [[ "$OPT_DISABLE_ROOT_SSH" == 1 && -z "$OPT_CREATE_USER" ]]; then
+        SSH_OPTION_ERROR="Disabling root SSH requires a non-root sudo user (--user)."
+    elif [[ -z "$OPT_SSH_KEYS" && ( "$OPT_DISABLE_ROOT_SSH" == 1 || "$OPT_DISABLE_PASSWORD_AUTH" == 1 || "$OPT_INSTALL_ROOT_KEY" == 1 ) ]]; then
+        SSH_OPTION_ERROR="Changing SSH authentication or installing a root key requires an explicit --ssh-key."
+    elif [[ -n "$OPT_SSH_KEYS" && -z "$OPT_CREATE_USER" && "$OPT_INSTALL_ROOT_KEY" != 1 ]]; then
+        SSH_OPTION_ERROR="Choose a non-root user (--user) or explicitly install the key for root (--install-root-key)."
+    fi
+    [[ -z "$SSH_OPTION_ERROR" ]]
 }
 
 # Normalize swap spec: auto | off | <MB> | <N>M | <N>G  -> prints auto | off | <MB>
@@ -656,6 +695,51 @@ _ssh_plan_ports() {
     fi
 }
 
+_ssh_tightening_auth() {
+    [[ "$OPT_DISABLE_PASSWORD_AUTH" == 1 || "$OPT_DISABLE_ROOT_SSH" == 1 ]]
+}
+
+# Require the real connection tuple before retiring any login path. A local
+# console or sudo without SSH_CONNECTION can still stage a second listener.
+_ssh_check_session() {
+    local client client_port server server_port extra
+    if [[ -z "${SSH_CONNECTION:-}" ]]; then
+        if [[ "$OPT_FINALIZE_SSH_PORT" == 1 ]] || _ssh_tightening_auth; then
+            local msg="Run from an SSH session on port $OPT_SSH_PORT. With sudo use sudo --preserve-env=SSH_CONNECTION bash init.sh ..."
+            if is_dry_run; then
+                log_warn "SSH_CONNECTION missing. Real execution will stop. $msg"
+            else
+                die "SSH_CONNECTION missing. $msg"
+            fi
+        fi
+        return 0
+    fi
+    read -r client client_port server server_port extra <<< "$SSH_CONNECTION"
+    if [[ -n "$extra" || "$SSH_CONNECTION" == *$'\n'* ]] ||
+       ! validate_ip_address "$client" || ! validate_ip_address "$server" ||
+       ! validate_port "$client_port" || ! validate_port "$server_port"; then
+        die "Malformed SSH_CONNECTION. Reconnect before changing SSH."
+    fi
+    if [[ "$OPT_FINALIZE_SSH_PORT" == 1 ]] || _ssh_tightening_auth; then
+        [[ "$server_port" == "$OPT_SSH_PORT" ]] || die "Reconnect on port $OPT_SSH_PORT before retiring old access."
+    fi
+}
+
+# Without PAM, a locked Linux account can be rejected before public-key
+# authentication. Inspect only the status, never modify the account password.
+_ssh_check_account() {
+    local config="$1" user="${OPT_CREATE_USER:-root}" status
+    [[ "$(_ssh_value "$config" usepam)" == no ]] || return 0
+    status="$(LC_ALL=C passwd -S "$user" 2>/dev/null)" || status=""
+    case "$status" in
+        "$user P "*|"$user NP "*) return 0 ;;
+    esac
+    if _ssh_tightening_auth; then
+        die "UsePAM no: '$user' is locked or its status is unknown. Refusing to disable existing login methods."
+    fi
+    log_warn "UsePAM no: '$user' may be locked. Verify key login before closing the current session."
+}
+
 _ssh_prepare() {
     SSH_SOCKET=0
     SSH_RELOAD_ATTEMPTED=0
@@ -692,15 +776,20 @@ _ssh_prepare() {
         fi
     fi
     if ! is_dry_run; then
-        local listeners
-        if [[ -n "${SSH_CONNECTION:-}" && " $SSH_OLD_PORTS " != *" ${SSH_CONNECTION##* } "* ]]; then
-            die "Current session uses a port outside the detected SSH config. Check service overrides first."
+        local listeners session_port
+        _ssh_check_session
+        if [[ -n "${SSH_CONNECTION:-}" ]]; then
+            read -r _ _ _ session_port <<< "$SSH_CONNECTION"
+            [[ " $SSH_OLD_PORTS " == *" $session_port "* ]] \
+                || die "Current session uses a port outside the detected SSH config. Check service overrides first."
+        elif [[ "$SSH_PORT_CHANGE" == 1 ]]; then
+            log_warn "SSH_CONNECTION missing. Cannot compare this session with the detected listeners."
+        fi
+        if _ssh_tightening_auth || [[ -n "$OPT_SSH_KEYS" ]]; then
+            _ssh_check_account "$SSH_BEFORE"
         fi
         if [[ "$OPT_FINALIZE_SSH_PORT" == 1 ]]; then
             _ssh_listening "$OPT_SSH_PORT" || die "Tested SSH port is not listening."
-            if [[ -n "${SSH_CONNECTION:-}" && "${SSH_CONNECTION##* }" != "$OPT_SSH_PORT" ]]; then
-                die "Run --finalize-ssh-port from a session on the tested port."
-            fi
         elif [[ "$SSH_PORT_CHANGE" == 1 ]]; then
             listeners="$(ss -H -lnt "sport = :$OPT_SSH_PORT")"
             [[ -z "$listeners" ]] || die "Port $OPT_SSH_PORT is already in use."
@@ -772,9 +861,11 @@ _ssh_verify_policy() {
 
 _ssh_verify_key_login() {
     local user="${OPT_CREATE_USER:-root}" addr laddr cfg paths home methods
+    _ssh_check_session
     _sec_user_has_valid_key "$user" || die "No verified supplied key in $user's authorized_keys."
-    read -r addr _ laddr _ <<< "${SSH_CONNECTION:-127.0.0.1 0 127.0.0.1 0}"
+    read -r addr _ laddr _ <<< "$SSH_CONNECTION"
     cfg="$("$SSHD_BIN" -T -C "user=$user,host=$addr,addr=$addr,laddr=$laddr,lport=$OPT_SSH_PORT")"
+    _ssh_check_account "$cfg"
     [[ "$(_ssh_value "$cfg" pubkeyauthentication)" == yes ]] || die "Public key login is disabled for $user."
     methods="$(_ssh_value "$cfg" authenticationmethods)"
     [[ "$methods" == any || " $methods " == *" publickey "* ]] || die "Additional authentication is required for $user."
@@ -794,7 +885,9 @@ _ssh_verify_key_login() {
             *) die "Root cannot log in with this key. Use a non-root user instead." ;;
         esac
     elif [[ "$OPT_DISABLE_ROOT_SSH" == 1 ]]; then
-        sudo -n -u "$user" -- /usr/bin/sudo -n /usr/bin/true || die "Passwordless sudo check failed for $user."
+        local true_bin
+        true_bin="$(type -P true)" || die "Missing true executable for sudo verification."
+        sudo -n -u "$user" -- /usr/bin/sudo -n "$true_bin" || die "Passwordless sudo check failed for $user."
         local root_cfg
         root_cfg="$("$SSHD_BIN" -T -C "user=root,host=$addr,addr=$addr,laddr=$laddr,lport=$OPT_SSH_PORT")"
         [[ "$(_ssh_value "$root_cfg" permitrootlogin)" == no ]] || die "A Match block overrides root login policy."
@@ -850,7 +943,7 @@ _ssh_apply() {
         "$SSHD_BIN" -t || die "sshd configuration test failed."
         after="$("$SSHD_BIN" -T)"
         _ssh_verify_policy "$after"
-        if [[ "$OPT_DISABLE_PASSWORD_AUTH" == 1 || "$OPT_DISABLE_ROOT_SSH" == 1 ]]; then
+        if _ssh_tightening_auth; then
             _ssh_verify_key_login
         fi
         SSH_RELOAD_ATTEMPTED=1
@@ -937,7 +1030,7 @@ run_whiptail_wizard() {
         "Select initialization modules (Space: toggle, Enter: confirm, Esc: cancel):\nSystem: ${OS_PRETTY_NAME}" \
         "$TUI_HEIGHT" "$TUI_WIDTH" 6 \
         "system"   "System base (APT upgrade, UTC timezone, hostname, Swap)" "$st_sys" \
-        "security" "Security (SSH port/keys, sudo user, UFW 80/443, Fail2ban)" "$st_sec" \
+        "security" "Security (SSH port/keys, sudo user, UFW, Fail2ban)" "$st_sec" \
         "network"  "Network tuning (BBR + fq, sysctl TCP, optional DNS)" "$st_net" \
         "tools"    "Common CLI tools & lightweight Bash / vim / tmux" "$st_tools" \
         "docker"   "Docker Engine + Compose v2 + log rotation" "$st_docker")" \
@@ -1004,11 +1097,11 @@ run_whiptail_wizard() {
         OPT_SWAP_MODE="$val"
     fi
 
-    # 3. Security options (including SSH port inputbox + UFW 80,443 + Fail2ban)
+    # 3. Security options (SSH, UFW and Fail2ban)
     if [[ "$MOD_SECURITY" -eq 1 ]]; then
         while true; do
             val="$(_whiptail --inputbox \
-                "SSH Port (1-65535).\nUFW firewall and Fail2ban will automatically allow and protect this port:" \
+                "SSH Port (1-65535).\nCurrent SSH listeners stay active during migration." \
                 12 "$TUI_WIDTH" "$OPT_SSH_PORT")" || _tui_cancel_abort
             val="$(printf '%s' "$val" | xargs)"
             if validate_port "$val"; then
@@ -1019,61 +1112,60 @@ run_whiptail_wizard() {
         done
 
         while true; do
-            val="$(_whiptail --inputbox \
-                "Create a non-root sudo user (optional, leave empty to skip, e.g. ops):" \
-                11 "$TUI_WIDTH" "$OPT_CREATE_USER")" || _tui_cancel_abort
-            val="$(printf '%s' "$val" | xargs)"
-            if [[ -z "$val" ]] || validate_username "$val"; then
-                OPT_CREATE_USER="$val"
-                break
-            fi
-            _tui_msgbox "Invalid username: '${val}'. Use lowercase letters/digits/_/- (not 'root')."
-        done
-
-        while true; do
-            val="$(_whiptail --inputbox \
-                "Paste a plain OpenSSH public key (optional).\nLeave empty to keep existing access. Test a new login before disabling passwords or root." \
-                13 "$TUI_WIDTH" "$OPT_SSH_KEYS")" || _tui_cancel_abort
-            val="$(printf '%s' "$val" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
-            if [[ -z "$val" ]] || validate_ssh_pubkey_line "$val"; then
-                OPT_SSH_KEYS="$val"
-                break
-            fi
-            _tui_msgbox "SSH public key format looks invalid.\nExpected ssh-ed25519 / ssh-rsa / ecdsa-sha2-* / sk-* public key."
-        done
-
-        local st_ufw="OFF" st_f2b="OFF" st_nopw="OFF" st_noroot="OFF" st_rootkey="OFF"
-        [[ "$OPT_INSTALL_ROOT_KEY" -eq 1 ]] && st_rootkey="ON"
-        [[ "$OPT_ENABLE_UFW" -eq 1 ]] && st_ufw="ON"
-        [[ "$OPT_ENABLE_FAIL2BAN" -eq 1 ]] && st_f2b="ON"
-        [[ "$OPT_DISABLE_PASSWORD_AUTH" -eq 1 ]] && st_nopw="ON"
-        [[ "$OPT_DISABLE_ROOT_SSH" -eq 1 ]] && st_noroot="ON"
-
-        selection="$(_whiptail --checklist \
-            "Security hardening options (Space: toggle):" \
-            18 "$TUI_WIDTH" 5 \
-            "ufw"         "Enable UFW firewall (auto-allows SSH port ${OPT_SSH_PORT})" "$st_ufw" \
-            "fail2ban"    "Install & enable Fail2ban (protects SSH port ${OPT_SSH_PORT})" "$st_f2b" \
-            "root_key"    "Also install the supplied public key for root" "$st_rootkey" \
-            "no_password" "Disable passwords (test supplied key first)" "$st_nopw" \
-            "no_root_ssh" "Completely disable root SSH login (requires sudo user + key)" "$st_noroot")" \
-            || _tui_cancel_abort
-
-        OPT_ENABLE_UFW=0; OPT_ENABLE_FAIL2BAN=0; OPT_DISABLE_PASSWORD_AUTH=0; OPT_DISABLE_ROOT_SSH=0; OPT_INSTALL_ROOT_KEY=0
-        [[ "$selection" == *'"root_key"'* ]] && OPT_INSTALL_ROOT_KEY=1
-        [[ "$selection" == *'"ufw"'* ]] && OPT_ENABLE_UFW=1
-        [[ "$selection" == *'"fail2ban"'* ]] && OPT_ENABLE_FAIL2BAN=1
-        [[ "$selection" == *'"no_password"'* ]] && OPT_DISABLE_PASSWORD_AUTH=1
-        [[ "$selection" == *'"no_root_ssh"'* ]] && OPT_DISABLE_ROOT_SSH=1
-
-        if [[ "$OPT_ENABLE_UFW" -eq 1 ]]; then
             while true; do
                 val="$(_whiptail --inputbox \
-                    "Additional UFW ports to allow (comma-separated, e.g. 80,443).\nNote: SSH port ${OPT_SSH_PORT}/tcp is ALWAYS allowed automatically." \
+                    "Create a non-root sudo user (optional, leave empty to skip, e.g. ops):" \
+                    11 "$TUI_WIDTH" "$OPT_CREATE_USER")" || _tui_cancel_abort
+                val="$(printf '%s' "$val" | xargs)"
+                if [[ -z "$val" ]] || validate_username "$val"; then
+                    OPT_CREATE_USER="$val"
+                    break
+                fi
+                _tui_msgbox "Invalid username: '${val}'. Use lowercase letters/digits/_/- (not 'root')."
+            done
+
+            OPT_SSH_KEYS="$(_whiptail --inputbox \
+                "Paste a plain OpenSSH public key (optional).\nFor root only, also select root_key on the next screen." \
+                13 "$TUI_WIDTH" "$OPT_SSH_KEYS")" || _tui_cancel_abort
+
+            local st_ufw="OFF" st_f2b="OFF" st_nopw="OFF" st_noroot="OFF" st_rootkey="OFF"
+            [[ "$OPT_INSTALL_ROOT_KEY" -eq 1 ]] && st_rootkey="ON"
+            [[ "$OPT_ENABLE_UFW" -eq 1 ]] && st_ufw="ON"
+            [[ "$OPT_ENABLE_FAIL2BAN" -eq 1 ]] && st_f2b="ON"
+            [[ "$OPT_DISABLE_PASSWORD_AUTH" -eq 1 ]] && st_nopw="ON"
+            [[ "$OPT_DISABLE_ROOT_SSH" -eq 1 ]] && st_noroot="ON"
+
+            selection="$(_whiptail --checklist \
+                "Security hardening options (Space: toggle):" \
+                18 "$TUI_WIDTH" 5 \
+                "ufw"         "Enable UFW firewall (auto-allows SSH port ${OPT_SSH_PORT})" "$st_ufw" \
+                "fail2ban"    "Install & enable Fail2ban (protects SSH port ${OPT_SSH_PORT})" "$st_f2b" \
+                "root_key"    "Also install the supplied public key for root" "$st_rootkey" \
+                "no_password" "Disable passwords (test supplied key first)" "$st_nopw" \
+                "no_root_ssh" "Completely disable root SSH login (requires sudo user + key)" "$st_noroot")" \
+                || _tui_cancel_abort
+
+            OPT_ENABLE_UFW=0; OPT_ENABLE_FAIL2BAN=0; OPT_DISABLE_PASSWORD_AUTH=0; OPT_DISABLE_ROOT_SSH=0; OPT_INSTALL_ROOT_KEY=0
+            [[ "$selection" == *'"root_key"'* ]] && OPT_INSTALL_ROOT_KEY=1
+            [[ "$selection" == *'"ufw"'* ]] && OPT_ENABLE_UFW=1
+            [[ "$selection" == *'"fail2ban"'* ]] && OPT_ENABLE_FAIL2BAN=1
+            [[ "$selection" == *'"no_password"'* ]] && OPT_DISABLE_PASSWORD_AUTH=1
+            [[ "$selection" == *'"no_root_ssh"'* ]] && OPT_DISABLE_ROOT_SSH=1
+
+            if validate_ssh_options; then break; fi
+            _tui_msgbox "$SSH_OPTION_ERROR"
+        done
+        if ! is_dry_run; then _ssh_check_session; fi
+
+        if [[ "$OPT_ENABLE_UFW" -eq 1 ]]; then
+            _sec_ufw_defaults "$(_sec_ufw_state)"
+            while true; do
+                val="$(_whiptail --inputbox \
+                    "Additional ports open to all sources (e.g. 80,443).\nLeave empty to add no extra rules." \
                     12 "$TUI_WIDTH" "$OPT_UFW_PORTS")" || _tui_cancel_abort
                 val="$(printf '%s' "$val" | xargs)"
                 if validate_ufw_ports_list "$val"; then
-                    OPT_UFW_PORTS="$val"
+                    _ui_set_ufw_ports "$val"
                     break
                 fi
                 _tui_msgbox "Invalid port list: '${val}'. Use comma-separated ports like 80,443,8080/tcp."
@@ -1145,7 +1237,7 @@ run_text_wizard() {
     printf '\n=== %s (%s) ===\n' "$TUI_TITLE" "$OS_PRETTY_NAME" >/dev/tty
 
     _prompt_yn "Run [1] System base (APT, UTC timezone, hostname, Swap)?" "$( [[ "$MOD_SYSTEM" -eq 1 ]] && echo y || echo n )" && MOD_SYSTEM=1 || MOD_SYSTEM=0
-    _prompt_yn "Run [2] Security (SSH port/keys, sudo user, UFW 80/443, Fail2ban)?" "$( [[ "$MOD_SECURITY" -eq 1 ]] && echo y || echo n )" && MOD_SECURITY=1 || MOD_SECURITY=0
+    _prompt_yn "Run [2] Security (SSH port/keys, sudo user, UFW, Fail2ban)?" "$( [[ "$MOD_SECURITY" -eq 1 ]] && echo y || echo n )" && MOD_SECURITY=1 || MOD_SECURITY=0
     _prompt_yn "Run [3] Network tuning (BBR + fq, sysctl TCP, optional DNS)?" "$( [[ "$MOD_NETWORK" -eq 1 ]] && echo y || echo n )" && MOD_NETWORK=1 || MOD_NETWORK=0
     _prompt_yn "Run [4] Common tools & lightweight Bash/vim/tmux?" "$( [[ "$MOD_TOOLS" -eq 1 ]] && echo y || echo n )" && MOD_TOOLS=1 || MOD_TOOLS=0
     _prompt_yn "Run [5] Docker Engine + Compose v2?" "$( [[ "$MOD_DOCKER" -eq 1 ]] && echo y || echo n )" && MOD_DOCKER=1 || MOD_DOCKER=0
@@ -1176,39 +1268,41 @@ run_text_wizard() {
             validate_port "$port" && { OPT_SSH_PORT="$port"; break; }
             printf 'Invalid port: %s\n' "$port" >/dev/tty
         done
-        local usr
         while true; do
-            usr="$(_prompt_line "Create non-root sudo user (empty = skip)" "$OPT_CREATE_USER")"
-            if [[ -z "$usr" ]] || validate_username "$usr"; then
-                OPT_CREATE_USER="$usr"
-                break
+            local usr
+            while true; do
+                usr="$(_prompt_line "Create non-root sudo user (empty = skip)" "$OPT_CREATE_USER")"
+                if [[ -z "$usr" ]] || validate_username "$usr"; then
+                    OPT_CREATE_USER="$usr"
+                    break
+                fi
+                printf 'Invalid username: %s\n' "$usr" >/dev/tty
+            done
+            OPT_SSH_KEYS="$(_prompt_line "SSH public key (type - to skip)" "$OPT_SSH_KEYS")"
+            [[ "$OPT_SSH_KEYS" == - ]] && OPT_SSH_KEYS=""
+            if [[ -n "$OPT_SSH_KEYS" ]]; then
+                _prompt_yn "Install the public key for root?" "$( [[ "$OPT_INSTALL_ROOT_KEY" -eq 1 ]] && echo y || echo n )" && OPT_INSTALL_ROOT_KEY=1 || OPT_INSTALL_ROOT_KEY=0
+            else
+                OPT_INSTALL_ROOT_KEY=0
             fi
-            printf 'Invalid username: %s\n' "$usr" >/dev/tty
+            _prompt_yn "Disable SSH passwords (test the supplied key first)?" "$( [[ "$OPT_DISABLE_PASSWORD_AUTH" -eq 1 ]] && echo y || echo n )" && OPT_DISABLE_PASSWORD_AUTH=1 || OPT_DISABLE_PASSWORD_AUTH=0
+            _prompt_yn "Completely disable root SSH login?" "$( [[ "$OPT_DISABLE_ROOT_SSH" -eq 1 ]] && echo y || echo n )" && OPT_DISABLE_ROOT_SSH=1 || OPT_DISABLE_ROOT_SSH=0
+            if validate_ssh_options; then break; fi
+            printf '%s\n' "$SSH_OPTION_ERROR" >/dev/tty
         done
-        local key
-        while true; do
-            key="$(_prompt_line "SSH public key (empty = keep existing)" "$OPT_SSH_KEYS")"
-            if [[ -z "$key" ]] || validate_ssh_pubkey_line "$key"; then
-                OPT_SSH_KEYS="$key"
-                break
-            fi
-            printf 'Invalid SSH public key format.\n' >/dev/tty
-        done
+        if ! is_dry_run; then _ssh_check_session; fi
         _prompt_yn "Enable UFW firewall?" "$( [[ "$OPT_ENABLE_UFW" -eq 1 ]] && echo y || echo n )" && OPT_ENABLE_UFW=1 || OPT_ENABLE_UFW=0
         if [[ "$OPT_ENABLE_UFW" -eq 1 ]]; then
+            _sec_ufw_defaults "$(_sec_ufw_state)"
             local ports
             while true; do
-                ports="$(_prompt_line "Additional UFW ports (SSH ${OPT_SSH_PORT}/tcp auto-allowed)" "$OPT_UFW_PORTS")"
-                validate_ufw_ports_list "$ports" && { OPT_UFW_PORTS="$ports"; break; }
+                ports="$(_prompt_line "Extra UFW ports open to all (type - for none)" "$OPT_UFW_PORTS")"
+                [[ "$ports" == - ]] && ports=""
+                validate_ufw_ports_list "$ports" && { _ui_set_ufw_ports "$ports"; break; }
                 printf 'Invalid port list.\n' >/dev/tty
             done
         fi
         _prompt_yn "Install & enable Fail2ban?" "$( [[ "$OPT_ENABLE_FAIL2BAN" -eq 1 ]] && echo y || echo n )" && OPT_ENABLE_FAIL2BAN=1 || OPT_ENABLE_FAIL2BAN=0
-        if [[ -n "$OPT_SSH_KEYS" ]]; then
-            _prompt_yn "Install the public key for root?" "$( [[ "$OPT_INSTALL_ROOT_KEY" -eq 1 ]] && echo y || echo n )" && OPT_INSTALL_ROOT_KEY=1 || OPT_INSTALL_ROOT_KEY=0
-        fi
-        _prompt_yn "Disable SSH passwords (test the supplied key first)?" "$( [[ "$OPT_DISABLE_PASSWORD_AUTH" -eq 1 ]] && echo y || echo n )" && OPT_DISABLE_PASSWORD_AUTH=1 || OPT_DISABLE_PASSWORD_AUTH=0
-        _prompt_yn "Completely disable root SSH login?" "$( [[ "$OPT_DISABLE_ROOT_SSH" -eq 1 ]] && echo y || echo n )" && OPT_DISABLE_ROOT_SSH=1 || OPT_DISABLE_ROOT_SSH=0
     fi
 
     if [[ "$MOD_NETWORK" -eq 1 ]]; then
@@ -1226,6 +1320,13 @@ run_text_wizard() {
     fi
     printf '\n%s\n\n' "$(format_plan_summary)" >/dev/tty
     _prompt_yn "Proceed with initialization?" "y" || _tui_cancel_abort
+}
+
+_ui_set_ufw_ports() {
+    # Accepting a suggested default must not count as an explicit request
+    # to open web ports if UFW becomes active before the actual change.
+    if [[ -z "$1" || "$1" != "$OPT_UFW_PORTS" ]]; then UFW_PORTS_EXPLICIT=1; fi
+    OPT_UFW_PORTS="$1"
 }
 
 _ui_existing_user_needs_consent() {
@@ -1528,7 +1629,7 @@ run_module_system() {
 # - Optional non-root sudo user (passwordless sudo validated via visudo)
 # - SSH public key import (manual paste / CLI / env) with deduplication
 # - Anti-lockout SSH hardening (00-vps-init.conf + Ubuntu ssh.socket support + sshd -t rollback)
-# - UFW firewall enabled by default (auto-allows chosen SSH port + default 80,443)
+# - UFW firewall with optional extra ports (80,443 only on initial enable)
 # - Fail2ban enabled by default (synced with chosen SSH port, systemd backend on Debian 12+/Ubuntu 24.04)
 
 _sec_get_home_dir() {
@@ -1649,8 +1750,6 @@ _sec_install_keys_for_user() {
     local added=0
     local line
     while IFS= read -r line || [[ -n "$line" ]]; do
-        line="$(printf '%s' "$line" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
-        [[ -z "$line" || "$line" == \#* ]] && continue
         validate_ssh_pubkey_line "$line" || die "Invalid SSH key for '$user'."
         if ! _sec_key_present "$auth_file" "$line"; then
             # Never add an unrestricted duplicate of a key with options.
@@ -1698,6 +1797,28 @@ UFW_ENABLE_ATTEMPTED=0
 UFW_ADDED=""
 UFW_FILES=(/etc/ufw/user.rules /etc/ufw/user6.rules /etc/ufw/ufw.conf /etc/default/ufw)
 
+_sec_ufw_state() {
+    local status
+    if ! command -v ufw >/dev/null 2>&1; then
+        printf 'inactive\n'
+        return
+    fi
+    status="$(LC_ALL=C ufw status 2>/dev/null)" || status=""
+    case "$status" in
+        'Status: active'*) printf 'active\n' ;;
+        'Status: inactive'*) printf 'inactive\n' ;;
+        *) printf 'unknown\n' ;;
+    esac
+}
+
+_sec_ufw_defaults() {
+    [[ "$UFW_PORTS_EXPLICIT" == 0 ]] || return 0
+    OPT_UFW_PORTS=""
+    if [[ "$1" == inactive && "$OPT_FINALIZE_SSH_PORT" != 1 ]]; then
+        OPT_UFW_PORTS="80,443"
+    fi
+}
+
 _sec_begin_network_change() {
     local files=("$SSH_MAIN" "$SSH_DROPIN") status
     if [[ "$SSH_SOCKET" == 1 && "$SSH_PORT_CHANGE" == 1 ]]; then
@@ -1706,13 +1827,17 @@ _sec_begin_network_change() {
     if [[ "$OPT_ENABLE_UFW" == 1 ]]; then
         apt_install ufw
         files+=("${UFW_FILES[@]}")
+        status="$(_sec_ufw_state)"
+        case "$status" in
+            active) UFW_WAS_ACTIVE=1 ;;
+            inactive) UFW_WAS_ACTIVE=0 ;;
+            *)
+                is_dry_run || die "Cannot determine UFW state."
+                log_warn "Cannot read UFW state in dry-run. Assuming active and preserving existing rules."
+                UFW_WAS_ACTIVE=1 ;;
+        esac
+        _sec_ufw_defaults "$status"
         if ! is_dry_run; then
-            status="$(LC_ALL=C ufw status)"
-            case "$status" in
-                'Status: active'*) UFW_WAS_ACTIVE=1 ;;
-                'Status: inactive'*) UFW_WAS_ACTIVE=0 ;;
-                *) die "Cannot determine UFW state." ;;
-            esac
             UFW_ADDED="$(LC_ALL=C ufw show added)"
         fi
     fi
@@ -2280,7 +2405,9 @@ OPT_DISABLE_PASSWORD_AUTH="${VPS_INIT_DISABLE_PASSWORD_AUTH:-0}"
 OPT_DISABLE_ROOT_SSH="${VPS_INIT_DISABLE_ROOT_SSH:-0}"
 OPT_FINALIZE_SSH_PORT="${VPS_INIT_FINALIZE_SSH_PORT:-0}"
 OPT_ENABLE_UFW="${VPS_INIT_ENABLE_UFW:-1}"
-OPT_UFW_PORTS="${VPS_INIT_UFW_PORTS:-80,443}"
+OPT_UFW_PORTS="${VPS_INIT_UFW_PORTS-}"
+UFW_PORTS_EXPLICIT=0
+if [[ -n "${VPS_INIT_UFW_PORTS+x}" ]]; then UFW_PORTS_EXPLICIT=1; fi
 OPT_ENABLE_FAIL2BAN="${VPS_INIT_ENABLE_FAIL2BAN:-1}"
 
 OPT_ENABLE_BBR="${VPS_INIT_ENABLE_BBR:-1}"
@@ -2324,7 +2451,7 @@ Module 1 - System Base:
 
 Module 2 - Security Hardening:
       --ssh-port PORT        Add SSH port and keep current ports during migration
-      --finalize-ssh-port    Retire old managed listeners after testing --ssh-port
+      --finalize-ssh-port    Retire old managed listeners from the tested SSH port
       --user NAME            Create non-root user with passwordless sudo
       --allow-existing-user  Permit changes to an existing user, including NOPASSWD sudo
       --ssh-key KEY          Plain OpenSSH public key (repeatable, targets --user)
@@ -2332,9 +2459,12 @@ Module 2 - Security Hardening:
       --keep-password-auth   Preserve current authentication settings (default)
       --disable-password-auth  Disable password and keyboard-interactive with --ssh-key
       --disable-root-ssh     Set PermitRootLogin no (requires --user and --ssh-key)
-      --ufw-ports LIST       Extra UFW ports besides SSH (default: 80,443; empty for SSH only)
+      --ufw-ports LIST       Extra ports (80,443 on first enable only, empty for SSH only)
       --no-ufw               Disable UFW firewall setup
       --no-fail2ban          Disable Fail2ban installation & setup
+
+  To retire a port or disable a login method, reconnect on the target port.
+  When using sudo, run sudo --preserve-env=SSH_CONNECTION bash init.sh ...
 
 Module 3 - Network Tuning:
       --no-bbr               Skip BBR & sysctl TCP tuning
@@ -2456,6 +2586,7 @@ parse_args() {
             --ufw-ports)
                 [[ $# -ge 2 ]] || die "--ufw-ports requires a value"
                 OPT_UFW_PORTS="$2"
+                UFW_PORTS_EXPLICIT=1
                 shift 2
                 ;;
             --no-ufw)
@@ -2540,26 +2671,8 @@ validate_all_options() {
 
     if [[ "$MOD_SECURITY" -eq 1 ]]; then
         validate_port "$OPT_SSH_PORT" || die "Invalid --ssh-port: '${OPT_SSH_PORT}'"
-        if [[ "$OPT_DISABLE_ROOT_SSH" == 1 ]]; then
-            [[ -n "$OPT_CREATE_USER" && "$OPT_INSTALL_ROOT_KEY" == 0 ]] \
-                || die "--disable-root-ssh needs --user and cannot be combined with --install-root-key."
-        fi
-        if [[ "$OPT_DISABLE_ROOT_SSH" == 1 || "$OPT_DISABLE_PASSWORD_AUTH" == 1 || "$OPT_INSTALL_ROOT_KEY" == 1 ]]; then
-            [[ -n "$OPT_SSH_KEYS" ]] || die "SSH authentication changes require an explicit --ssh-key."
-        fi
-        if [[ -n "$OPT_SSH_KEYS" ]]; then
-            [[ -n "$OPT_CREATE_USER" || "$OPT_INSTALL_ROOT_KEY" == 1 ]] \
-                || die "Supply --user for --ssh-key or explicitly select --install-root-key."
-            command -v ssh-keygen >/dev/null || die "Install openssh-client to verify public keys."
-            local line has_any_valid=0
-            while IFS= read -r line || [[ -n "$line" ]]; do
-                line="$(printf '%s' "$line" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
-                [[ -z "$line" || "$line" == \#* ]] && continue
-                validate_ssh_pubkey_line "$line" || die "Invalid SSH public key provided."
-                has_any_valid=1
-            done <<< "$OPT_SSH_KEYS"
-            [[ "$has_any_valid" -eq 1 ]] || die "No valid SSH public key found in --ssh-key."
-        fi
+        validate_ssh_options || die "$SSH_OPTION_ERROR"
+        _ssh_check_session
         if [[ "$OPT_ENABLE_UFW" -eq 1 ]]; then
             validate_ufw_ports_list "$OPT_UFW_PORTS" || die "Invalid --ufw-ports: '${OPT_UFW_PORTS}'"
         fi
@@ -2632,9 +2745,8 @@ main() {
     fi
 
     if [[ "$VPS_INIT_YES" -ne 1 ]]; then
-        local previous_port="$OPT_SSH_PORT"
         run_interactive_ui
-        if [[ "$OPT_SSH_PORT" != "$previous_port" ]]; then SSH_PORT_EXPLICIT=1; fi
+        if [[ "$MOD_SECURITY" == 1 ]]; then SSH_PORT_EXPLICIT=1; fi
     fi
 
     validate_all_options

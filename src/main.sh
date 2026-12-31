@@ -68,7 +68,9 @@ OPT_DISABLE_PASSWORD_AUTH="${VPS_INIT_DISABLE_PASSWORD_AUTH:-0}"
 OPT_DISABLE_ROOT_SSH="${VPS_INIT_DISABLE_ROOT_SSH:-0}"
 OPT_FINALIZE_SSH_PORT="${VPS_INIT_FINALIZE_SSH_PORT:-0}"
 OPT_ENABLE_UFW="${VPS_INIT_ENABLE_UFW:-1}"
-OPT_UFW_PORTS="${VPS_INIT_UFW_PORTS:-80,443}"
+OPT_UFW_PORTS="${VPS_INIT_UFW_PORTS-}"
+UFW_PORTS_EXPLICIT=0
+if [[ -n "${VPS_INIT_UFW_PORTS+x}" ]]; then UFW_PORTS_EXPLICIT=1; fi
 OPT_ENABLE_FAIL2BAN="${VPS_INIT_ENABLE_FAIL2BAN:-1}"
 
 OPT_ENABLE_BBR="${VPS_INIT_ENABLE_BBR:-1}"
@@ -112,7 +114,7 @@ Module 1 - System Base:
 
 Module 2 - Security Hardening:
       --ssh-port PORT        Add SSH port and keep current ports during migration
-      --finalize-ssh-port    Retire old managed listeners after testing --ssh-port
+      --finalize-ssh-port    Retire old managed listeners from the tested SSH port
       --user NAME            Create non-root user with passwordless sudo
       --allow-existing-user  Permit changes to an existing user, including NOPASSWD sudo
       --ssh-key KEY          Plain OpenSSH public key (repeatable, targets --user)
@@ -120,9 +122,12 @@ Module 2 - Security Hardening:
       --keep-password-auth   Preserve current authentication settings (default)
       --disable-password-auth  Disable password and keyboard-interactive with --ssh-key
       --disable-root-ssh     Set PermitRootLogin no (requires --user and --ssh-key)
-      --ufw-ports LIST       Extra UFW ports besides SSH (default: 80,443; empty for SSH only)
+      --ufw-ports LIST       Extra ports (80,443 on first enable only, empty for SSH only)
       --no-ufw               Disable UFW firewall setup
       --no-fail2ban          Disable Fail2ban installation & setup
+
+  To retire a port or disable a login method, reconnect on the target port.
+  When using sudo, run sudo --preserve-env=SSH_CONNECTION bash init.sh ...
 
 Module 3 - Network Tuning:
       --no-bbr               Skip BBR & sysctl TCP tuning
@@ -244,6 +249,7 @@ parse_args() {
             --ufw-ports)
                 [[ $# -ge 2 ]] || die "--ufw-ports requires a value"
                 OPT_UFW_PORTS="$2"
+                UFW_PORTS_EXPLICIT=1
                 shift 2
                 ;;
             --no-ufw)
@@ -328,26 +334,8 @@ validate_all_options() {
 
     if [[ "$MOD_SECURITY" -eq 1 ]]; then
         validate_port "$OPT_SSH_PORT" || die "Invalid --ssh-port: '${OPT_SSH_PORT}'"
-        if [[ "$OPT_DISABLE_ROOT_SSH" == 1 ]]; then
-            [[ -n "$OPT_CREATE_USER" && "$OPT_INSTALL_ROOT_KEY" == 0 ]] \
-                || die "--disable-root-ssh needs --user and cannot be combined with --install-root-key."
-        fi
-        if [[ "$OPT_DISABLE_ROOT_SSH" == 1 || "$OPT_DISABLE_PASSWORD_AUTH" == 1 || "$OPT_INSTALL_ROOT_KEY" == 1 ]]; then
-            [[ -n "$OPT_SSH_KEYS" ]] || die "SSH authentication changes require an explicit --ssh-key."
-        fi
-        if [[ -n "$OPT_SSH_KEYS" ]]; then
-            [[ -n "$OPT_CREATE_USER" || "$OPT_INSTALL_ROOT_KEY" == 1 ]] \
-                || die "Supply --user for --ssh-key or explicitly select --install-root-key."
-            command -v ssh-keygen >/dev/null || die "Install openssh-client to verify public keys."
-            local line has_any_valid=0
-            while IFS= read -r line || [[ -n "$line" ]]; do
-                line="$(printf '%s' "$line" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
-                [[ -z "$line" || "$line" == \#* ]] && continue
-                validate_ssh_pubkey_line "$line" || die "Invalid SSH public key provided."
-                has_any_valid=1
-            done <<< "$OPT_SSH_KEYS"
-            [[ "$has_any_valid" -eq 1 ]] || die "No valid SSH public key found in --ssh-key."
-        fi
+        validate_ssh_options || die "$SSH_OPTION_ERROR"
+        _ssh_check_session
         if [[ "$OPT_ENABLE_UFW" -eq 1 ]]; then
             validate_ufw_ports_list "$OPT_UFW_PORTS" || die "Invalid --ufw-ports: '${OPT_UFW_PORTS}'"
         fi
@@ -420,9 +408,8 @@ main() {
     fi
 
     if [[ "$VPS_INIT_YES" -ne 1 ]]; then
-        local previous_port="$OPT_SSH_PORT"
         run_interactive_ui
-        if [[ "$OPT_SSH_PORT" != "$previous_port" ]]; then SSH_PORT_EXPLICIT=1; fi
+        if [[ "$MOD_SECURITY" == 1 ]]; then SSH_PORT_EXPLICIT=1; fi
     fi
 
     validate_all_options

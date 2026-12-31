@@ -3,7 +3,7 @@
 # - Optional non-root sudo user (passwordless sudo validated via visudo)
 # - SSH public key import (manual paste / CLI / env) with deduplication
 # - Anti-lockout SSH hardening (00-vps-init.conf + Ubuntu ssh.socket support + sshd -t rollback)
-# - UFW firewall enabled by default (auto-allows chosen SSH port + default 80,443)
+# - UFW firewall with optional extra ports (80,443 only on initial enable)
 # - Fail2ban enabled by default (synced with chosen SSH port, systemd backend on Debian 12+/Ubuntu 24.04)
 
 _sec_get_home_dir() {
@@ -124,8 +124,6 @@ _sec_install_keys_for_user() {
     local added=0
     local line
     while IFS= read -r line || [[ -n "$line" ]]; do
-        line="$(printf '%s' "$line" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
-        [[ -z "$line" || "$line" == \#* ]] && continue
         validate_ssh_pubkey_line "$line" || die "Invalid SSH key for '$user'."
         if ! _sec_key_present "$auth_file" "$line"; then
             # Never add an unrestricted duplicate of a key with options.
@@ -173,6 +171,28 @@ UFW_ENABLE_ATTEMPTED=0
 UFW_ADDED=""
 UFW_FILES=(/etc/ufw/user.rules /etc/ufw/user6.rules /etc/ufw/ufw.conf /etc/default/ufw)
 
+_sec_ufw_state() {
+    local status
+    if ! command -v ufw >/dev/null 2>&1; then
+        printf 'inactive\n'
+        return
+    fi
+    status="$(LC_ALL=C ufw status 2>/dev/null)" || status=""
+    case "$status" in
+        'Status: active'*) printf 'active\n' ;;
+        'Status: inactive'*) printf 'inactive\n' ;;
+        *) printf 'unknown\n' ;;
+    esac
+}
+
+_sec_ufw_defaults() {
+    [[ "$UFW_PORTS_EXPLICIT" == 0 ]] || return 0
+    OPT_UFW_PORTS=""
+    if [[ "$1" == inactive && "$OPT_FINALIZE_SSH_PORT" != 1 ]]; then
+        OPT_UFW_PORTS="80,443"
+    fi
+}
+
 _sec_begin_network_change() {
     local files=("$SSH_MAIN" "$SSH_DROPIN") status
     if [[ "$SSH_SOCKET" == 1 && "$SSH_PORT_CHANGE" == 1 ]]; then
@@ -181,13 +201,17 @@ _sec_begin_network_change() {
     if [[ "$OPT_ENABLE_UFW" == 1 ]]; then
         apt_install ufw
         files+=("${UFW_FILES[@]}")
+        status="$(_sec_ufw_state)"
+        case "$status" in
+            active) UFW_WAS_ACTIVE=1 ;;
+            inactive) UFW_WAS_ACTIVE=0 ;;
+            *)
+                is_dry_run || die "Cannot determine UFW state."
+                log_warn "Cannot read UFW state in dry-run. Assuming active and preserving existing rules."
+                UFW_WAS_ACTIVE=1 ;;
+        esac
+        _sec_ufw_defaults "$status"
         if ! is_dry_run; then
-            status="$(LC_ALL=C ufw status)"
-            case "$status" in
-                'Status: active'*) UFW_WAS_ACTIVE=1 ;;
-                'Status: inactive'*) UFW_WAS_ACTIVE=0 ;;
-                *) die "Cannot determine UFW state." ;;
-            esac
             UFW_ADDED="$(LC_ALL=C ufw show added)"
         fi
     fi

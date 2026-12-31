@@ -74,6 +74,51 @@ _ssh_plan_ports() {
     fi
 }
 
+_ssh_tightening_auth() {
+    [[ "$OPT_DISABLE_PASSWORD_AUTH" == 1 || "$OPT_DISABLE_ROOT_SSH" == 1 ]]
+}
+
+# Require the real connection tuple before retiring any login path. A local
+# console or sudo without SSH_CONNECTION can still stage a second listener.
+_ssh_check_session() {
+    local client client_port server server_port extra
+    if [[ -z "${SSH_CONNECTION:-}" ]]; then
+        if [[ "$OPT_FINALIZE_SSH_PORT" == 1 ]] || _ssh_tightening_auth; then
+            local msg="Run from an SSH session on port $OPT_SSH_PORT. With sudo use sudo --preserve-env=SSH_CONNECTION bash init.sh ..."
+            if is_dry_run; then
+                log_warn "SSH_CONNECTION missing. Real execution will stop. $msg"
+            else
+                die "SSH_CONNECTION missing. $msg"
+            fi
+        fi
+        return 0
+    fi
+    read -r client client_port server server_port extra <<< "$SSH_CONNECTION"
+    if [[ -n "$extra" || "$SSH_CONNECTION" == *$'\n'* ]] ||
+       ! validate_ip_address "$client" || ! validate_ip_address "$server" ||
+       ! validate_port "$client_port" || ! validate_port "$server_port"; then
+        die "Malformed SSH_CONNECTION. Reconnect before changing SSH."
+    fi
+    if [[ "$OPT_FINALIZE_SSH_PORT" == 1 ]] || _ssh_tightening_auth; then
+        [[ "$server_port" == "$OPT_SSH_PORT" ]] || die "Reconnect on port $OPT_SSH_PORT before retiring old access."
+    fi
+}
+
+# Without PAM, a locked Linux account can be rejected before public-key
+# authentication. Inspect only the status, never modify the account password.
+_ssh_check_account() {
+    local config="$1" user="${OPT_CREATE_USER:-root}" status
+    [[ "$(_ssh_value "$config" usepam)" == no ]] || return 0
+    status="$(LC_ALL=C passwd -S "$user" 2>/dev/null)" || status=""
+    case "$status" in
+        "$user P "*|"$user NP "*) return 0 ;;
+    esac
+    if _ssh_tightening_auth; then
+        die "UsePAM no: '$user' is locked or its status is unknown. Refusing to disable existing login methods."
+    fi
+    log_warn "UsePAM no: '$user' may be locked. Verify key login before closing the current session."
+}
+
 _ssh_prepare() {
     SSH_SOCKET=0
     SSH_RELOAD_ATTEMPTED=0
@@ -110,15 +155,20 @@ _ssh_prepare() {
         fi
     fi
     if ! is_dry_run; then
-        local listeners
-        if [[ -n "${SSH_CONNECTION:-}" && " $SSH_OLD_PORTS " != *" ${SSH_CONNECTION##* } "* ]]; then
-            die "Current session uses a port outside the detected SSH config. Check service overrides first."
+        local listeners session_port
+        _ssh_check_session
+        if [[ -n "${SSH_CONNECTION:-}" ]]; then
+            read -r _ _ _ session_port <<< "$SSH_CONNECTION"
+            [[ " $SSH_OLD_PORTS " == *" $session_port "* ]] \
+                || die "Current session uses a port outside the detected SSH config. Check service overrides first."
+        elif [[ "$SSH_PORT_CHANGE" == 1 ]]; then
+            log_warn "SSH_CONNECTION missing. Cannot compare this session with the detected listeners."
+        fi
+        if _ssh_tightening_auth || [[ -n "$OPT_SSH_KEYS" ]]; then
+            _ssh_check_account "$SSH_BEFORE"
         fi
         if [[ "$OPT_FINALIZE_SSH_PORT" == 1 ]]; then
             _ssh_listening "$OPT_SSH_PORT" || die "Tested SSH port is not listening."
-            if [[ -n "${SSH_CONNECTION:-}" && "${SSH_CONNECTION##* }" != "$OPT_SSH_PORT" ]]; then
-                die "Run --finalize-ssh-port from a session on the tested port."
-            fi
         elif [[ "$SSH_PORT_CHANGE" == 1 ]]; then
             listeners="$(ss -H -lnt "sport = :$OPT_SSH_PORT")"
             [[ -z "$listeners" ]] || die "Port $OPT_SSH_PORT is already in use."
@@ -190,9 +240,11 @@ _ssh_verify_policy() {
 
 _ssh_verify_key_login() {
     local user="${OPT_CREATE_USER:-root}" addr laddr cfg paths home methods
+    _ssh_check_session
     _sec_user_has_valid_key "$user" || die "No verified supplied key in $user's authorized_keys."
-    read -r addr _ laddr _ <<< "${SSH_CONNECTION:-127.0.0.1 0 127.0.0.1 0}"
+    read -r addr _ laddr _ <<< "$SSH_CONNECTION"
     cfg="$("$SSHD_BIN" -T -C "user=$user,host=$addr,addr=$addr,laddr=$laddr,lport=$OPT_SSH_PORT")"
+    _ssh_check_account "$cfg"
     [[ "$(_ssh_value "$cfg" pubkeyauthentication)" == yes ]] || die "Public key login is disabled for $user."
     methods="$(_ssh_value "$cfg" authenticationmethods)"
     [[ "$methods" == any || " $methods " == *" publickey "* ]] || die "Additional authentication is required for $user."
@@ -212,7 +264,9 @@ _ssh_verify_key_login() {
             *) die "Root cannot log in with this key. Use a non-root user instead." ;;
         esac
     elif [[ "$OPT_DISABLE_ROOT_SSH" == 1 ]]; then
-        sudo -n -u "$user" -- /usr/bin/sudo -n /usr/bin/true || die "Passwordless sudo check failed for $user."
+        local true_bin
+        true_bin="$(type -P true)" || die "Missing true executable for sudo verification."
+        sudo -n -u "$user" -- /usr/bin/sudo -n "$true_bin" || die "Passwordless sudo check failed for $user."
         local root_cfg
         root_cfg="$("$SSHD_BIN" -T -C "user=root,host=$addr,addr=$addr,laddr=$laddr,lport=$OPT_SSH_PORT")"
         [[ "$(_ssh_value "$root_cfg" permitrootlogin)" == no ]] || die "A Match block overrides root login policy."
@@ -268,7 +322,7 @@ _ssh_apply() {
         "$SSHD_BIN" -t || die "sshd configuration test failed."
         after="$("$SSHD_BIN" -T)"
         _ssh_verify_policy "$after"
-        if [[ "$OPT_DISABLE_PASSWORD_AUTH" == 1 || "$OPT_DISABLE_ROOT_SSH" == 1 ]]; then
+        if _ssh_tightening_auth; then
             _ssh_verify_key_login
         fi
         SSH_RELOAD_ATTEMPTED=1

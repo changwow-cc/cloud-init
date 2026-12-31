@@ -366,7 +366,14 @@ ensure_managed_block() {
 
 # Detect current active SSH port (for display & default value)
 detect_current_ssh_port() {
-    local port=""
+    local port="" ports
+    if has_systemd && systemctl is-active --quiet ssh.socket 2>/dev/null; then
+        ports="$(_ssh_socket_ports)" || die "Cannot read the active ssh.socket listeners."
+        port="${ports%% *}"
+        validate_port "$port" || die "Cannot determine the port of the active ssh.socket."
+        printf '%s\n' "$port"
+        return 0
+    fi
     if [[ -f /etc/ssh/sshd_config ]]; then
         # Check sshd -T if available and running as root
         if command -v sshd >/dev/null 2>&1 && [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
